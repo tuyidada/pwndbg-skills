@@ -1,0 +1,99 @@
+# 与 pwntools 共享同一个调试会话
+
+目标：pwntools 脚本负责**程序 IO**，pwndbg 负责**观察和控制**，两者都在 `agent-pwndbg` 这个 tmux session 里，
+AI 用同一套 `pwndbg.sh` 命令操作，人类用一条 attach 命令就能看到全部。
+
+```
+agent-pwndbg
+├─ io  : python3 solve.py   ← $P io / io-keys / io-tail
+└─ gdb : pwndbg             ← $P cmd / wait / int（由 pwntools 通过 context.terminal 拉起）
+```
+
+## 1. 接入方式：context.terminal 钩子
+
+pwntools 拉起调试器时执行 `context.terminal + [调试器命令行]`。把 terminal 指向 `pwndbg.sh term`：
+
+```python
+from pwn import *
+import os
+
+PWNDBG_SH = '/abs/path/to/pwndbg/scripts/pwndbg.sh'
+context.terminal = [PWNDBG_SH, 'term']
+context.binary = elf = ELF('./chall')
+```
+
+`term` 做的事：
+1. 若 session 不存在就创建（含 `io` 窗口）；
+2. 杀掉旧的 `gdb` 窗口，用 pwntools 给的命令新建一个（history 从 0 开始，增量读取不受干扰）；
+3. 在 gdb 命令后插入 `-x assets/agent.gdb`，保证在 pwntools 自己的 gdbscript 之前生效（关分页、关确认、精简 context）。
+
+> 建议用绝对路径；`term` 使用与 AI 相同的 socket（`$CLAUDE_TMUX_SOCKET_DIR/claude.sock`），
+> 若脚本运行环境里改了这个变量，需与 AI 侧保持一致。
+
+## 2. 三种挂载姿势
+
+### a) 附加到运行中的进程（最常用）
+```python
+p = process(elf.path)
+gdb.attach(p, gdbscript='''
+b *main+42
+continue
+''')
+p.sendlineafter(b'> ', b'1')
+```
+`gdb.attach` 会阻塞到调试器真正附加上为止，之后脚本继续往下跑。
+
+### b) 从第一条指令开始调试
+```python
+p = gdb.debug(elf.path, gdbscript='b main\ncontinue')
+```
+pwntools 用 gdbserver 启动程序，IO 仍走 `p`。适合需要在 libc 初始化前下断的场景。
+
+### c) 用开关控制是否调试
+```python
+def start():
+    if args.GDB:
+        return gdb.debug(elf.path, gdbscript=GDBSCRIPT)
+    return process(elf.path)
+```
+运行：`$P io 'python3 solve.py GDB'`；不带 `GDB` 即普通运行，方便对比。
+
+## 3. AI 的协作节奏
+
+```bash
+$P io 'python3 solve.py GDB'      # 1. 在 io 窗口运行脚本（io 窗口在 start/term/io 时自动创建）
+$P wait-gdb -T 40                 # 2. 等 pwntools 拉起「新的」gdb 窗口并出现 pwndbg>（首次加载符号较慢）
+$P cmd 'context'                  # 3. 观察现场
+$P cmd 'continue'                 # 4. 放行；若返回 2，说明程序在等 pwntools 发数据
+$P io-tail 20                     # 5. 看脚本侧进度 / 报错
+```
+
+> 为什么用 `wait-gdb` 而不是 `wait`：上一轮的 gdb 窗口可能还停在旧 prompt 上，`wait` 会立刻返回旧输出；
+> `wait-gdb` 记住 `io` 发送前的 gdb pane id，只认新建的窗口。
+
+同步点：在脚本中关键位置放 `pause()`（pwntools 内置，等待回车）。流程：
+脚本停在 `pause()` → AI 在 gdb 侧 `cmd` 观察/改内存 → `$P cmd 'continue'`（返回 2 正常）→ `$P io ''` 发回车放行脚本 → `$P wait` 等下一个断点。
+
+> 注意：gdb 停在断点时被调进程是冻结的，脚本里的 `recv*` 会一直等。脚本侧看起来"卡住"时，先查 `$P status`，
+> 如果是 `prompt`，说明是 gdb 停着，需要 `continue`。
+
+## 4. 交互式脚本 / REPL
+
+想边调边手动发数据，在 io 窗口开交互式 python：
+
+```bash
+$P io 'PYTHON_BASIC_REPL=1 python3 -i solve.py GDB'
+$P io "p.sendline(b'AAAA')"
+$P io 'print(p.recvline())'
+```
+`PYTHON_BASIC_REPL=1` 必须带上（新版 REPL 会干扰 send-keys，见 tmux skill）。
+
+## 5. 故障排查
+
+| 现象 | 原因 / 处理 |
+|---|---|
+| `gdb.attach` 一直等、gdb 窗口报 `ptrace: Operation not permitted` | `ptrace_scope` 限制；告诉用户执行 `echo 0 \| sudo tee /proc/sys/kernel/yama/ptrace_scope` 或改用 `gdb.debug` |
+| `$P status` 返回 `none` | `term` 没被调用：检查 `context.terminal` 路径是否可执行、是否绝对路径 |
+| gdb 窗口里没有 `[agent.gdb] profile loaded` | pwntools 传入的是脚本路径而不是 gdb 命令行，无法注入；手动 `$P cmd 'source /abs/path/agent.gdb'` |
+| 每次运行旧 gdb 被杀 | 设计如此：固定窗口只保留一个调试会话，保证增量读取正确 |
+| 脚本退出后 gdb 窗口显示 `Pane is dead` | 被调进程结束、gdb 随之退出；再次运行脚本即可重建 |
