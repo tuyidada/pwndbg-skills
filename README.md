@@ -149,6 +149,17 @@ $P io-tail 20                 # 查看脚本输出
 | `PWNDBG_LOCK_TIMEOUT` | `60` | 并发 `flock` 等待超时秒数 |
 | `PWNDBG_PROMPT_RE` | `^(pwndbg>\|\(gdb\)\|gef➤)[[:space:]]*$` | 自定义 prompt 匹配正则 |
 
+## 设计边界与使用规定
+
+以下两点为本方案的**刻意设计边界**，使用和编写自动化脚本时请直接按规定遵守：
+
+1. **`input` / `io` 仅限可打印 ASCII 文本；二进制 payload 一律走 pwntools 或重定向**
+   - `input`/`io` 底层是 `tmux send-keys`（PTY 行规程会拦截 `\x03`/`\x04`/换行且无法传 `\x00`）。
+   - 含 NUL、控制字节、多行或 256B+ 原始 payload 时：多阶段交互与完整 exploit 统一用同会话的 `pwntools`（`p.send()` 走原生 pipe），一次性静态输入用 `$P cmd 'run < /tmp/payload.bin'`。
+2. **普通 `wait` 只认 GDB prompt，停在目标 `> ` 时返回 RC=2**
+   - `RC=0` 严格表示「已回到 `pwndbg>`，可发下一条 `cmd`」；`RC=2` 表示「目标仍在运行（含停在自身菜单 `> `）」，避免混淆调试器状态与被调程序状态。
+   - 自动化脚本不要对普通 `wait` / `cmd 'run'` / `cmd 'continue'` 直接使用 `&&`；需要等目标打印菜单提示就继续时，显式使用 `$P wait -e '> '` 或 `$P input -e '> '`（匹配即返 `RC=0`）。
+
 ## 接入 AI Agent
 
 将本仓库中的 `tmux/`、`tmux-guide/`、`pwndbg/` 三个目录复制或软链接到你的 Agent skills 目录（例如 `~/.claude/skills/`、`~/.gemini/config/skills/` 或项目 `.agents/skills/`），在提示词中要求用 pwndbg / gdb 调试或给 pwntools 挂调试器时即可自动触发。
