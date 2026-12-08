@@ -29,10 +29,10 @@ pwndbg-skills/
         └── pwntools.md         # 与 pwntools（gdb.attach / gdb.debug）共享会话指南
 ```
 
-三个 skill 的分工：
-- `tmux`：提供私密 socket 约定（`$CLAUDE_TMUX_SOCKET_DIR/claude.sock`，默认 `/tmp/claude-tmux-sockets/claude.sock`）与通用按键/轮询能力。
-- `tmux-guide`：约束 AI 只操作 `agent-` 前缀 session、永不 attach、永不 `kill-server`。
-- `pwndbg`：在以上约定之上，固定使用 `agent-pwndbg` 会话（`io` + `gdb` 双窗口）完成低 token 交互式调试。
+三个 skill 的明确定位与边界：
+- `tmux`：**通用交互式 TTY / REPL 控制器**（`python3`、`lldb`、`psql`、`mysql`、`node`、`ssh` 等），工作在私密 socket（`$CLAUDE_TMUX_SOCKET_DIR/claude.sock`，严格使用 `-S "$SOCKET"`），提供 `find-sessions.sh` 与支持 `-S`/`-L` 的 `wait-for-text.sh`。
+- `tmux-guide`：**非交互后台长任务与常驻服务运行器**（>2 分钟编译/测试/训练、dev server、端口转发、120s 超时兜底），使用默认 tmux 服务的 `agent-` 前缀 session + `sleep infinity` 保活保留退出码，严禁 attach 与 `kill-server`。
+- `pwndbg`：**Linux ELF / pwndbg / pwntools 专用动态调试器**，复用 `tmux` 的私密 socket 与 `tmux-guide` 的 `agent-` 安全边界，在固定 session `agent-pwndbg`（`io` + `gdb` 双窗口）上实现增量读取、状态机、错误码、`agent.gdb` 与 `pwntools` 共享会话。
 
 ## 核心特性
 

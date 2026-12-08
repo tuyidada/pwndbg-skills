@@ -1,103 +1,114 @@
 ---
 name: tmux
-description: Remote control tmux sessions for interactive CLIs (python, gdb, etc.) by sending keystrokes and scraping pane output. TRIGGER when user requests to "operate tmux", "split pane", "run in tmux", "interactive debug", "start REPL", or running interactive CLI commands.
-license: Vibecoded
+description: >
+  Control interactive CLI programs and REPLs inside an isolated private-socket tmux
+  session by sending keystrokes, synchronizing on prompts, and capturing pane output.
+  Use whenever the user asks to operate tmux, split panes, start or drive an interactive
+  REPL or TTY tool (python3, ipdb, node, psql, mysql, sqlite3, ssh, lldb, interactive
+  shell), or send keystrokes/control keys to a live terminal program — including Chinese
+  prompts like 操作 tmux、分屏、启动交互式终端/REPL、向交互式命令行发输入、用 lldb 调试.
+  Do NOT use for Linux ELF / pwndbg / pwntools debugging (use the `pwndbg` skill instead),
+  and do NOT use for fire-and-forget long-running builds, test suites, or background
+  daemons that do not require interactive keystrokes (use the `tmux-guide` skill instead).
+compatibility: Requires Linux or macOS with stock tmux and bash.
+license: MIT
 ---
 
-# tmux Skill
+# tmux — Interactive TTY Controller
 
-Use tmux as a programmable terminal multiplexer for interactive work. Works on Linux and macOS with stock tmux; avoid custom config by using a private socket.
+Drive interactive terminal programs on a **private tmux socket** so agent sessions stay
+completely isolated from the user's personal tmux server and custom `.tmux.conf`.
 
-## Quickstart (isolated socket)
+> Script paths below are relative to this skill's directory.
+
+## Choose the Right Skill
+
+| Need | Skill |
+|---|---|
+| Interactive REPL or TTY app (`python3`, `ipdb`, `psql`, `mysql`, `node`, `ssh`, `lldb`, multi-pane TUI) | **This skill (`tmux`)** |
+| Non-interactive long task (>2 min build/test/train) or background daemon (dev server, port forward) | **`tmux-guide`** |
+| Linux ELF / `pwndbg` / `gdb` / `pwntools` dynamic debugging | **`pwndbg`** |
+
+## 1. Quickstart (Private Socket)
 
 ```bash
-SOCKET_DIR=${TMPDIR:-/tmp}/claude-tmux-sockets  # well-known dir for all agent sockets
+SOCKET_DIR="${CLAUDE_TMUX_SOCKET_DIR:-${TMPDIR:-/tmp}/claude-tmux-sockets}"
 mkdir -p "$SOCKET_DIR"
-SOCKET="$SOCKET_DIR/claude.sock"                # keep agent sessions separate from your personal tmux
-SESSION=claude-python                           # slug-like names; avoid spaces
-tmux -S "$SOCKET" new -d -s "$SESSION" -n shell
-tmux -S "$SOCKET" send-keys -t "$SESSION":0.0 -- 'python3 -q' Enter
-tmux -S "$SOCKET" capture-pane -p -J -t "$SESSION":0.0 -S -200  # watch output
-tmux -S "$SOCKET" kill-session -t "$SESSION"                   # clean up
+SOCKET="$SOCKET_DIR/claude.sock"
+SESSION=claude-py                                     # short slug; no spaces
+
+tmux -f /dev/null -S "$SOCKET" new-session -d -s "$SESSION" -n main -x 200 -y 50
+tmux -S "$SOCKET" send-keys -t "$SESSION":0.0 -l -- 'PYTHON_BASIC_REPL=1 python3 -q'
+tmux -S "$SOCKET" send-keys -t "$SESSION":0.0 Enter
+./scripts/wait-for-text.sh -S "$SOCKET" -t "$SESSION":0.0 -p '^>>>' -T 15
+tmux -S "$SOCKET" send-keys -t "$SESSION":0.0 -l -- 'print(2 + 2)'
+tmux -S "$SOCKET" send-keys -t "$SESSION":0.0 Enter
+./scripts/wait-for-text.sh -S "$SOCKET" -t "$SESSION":0.0 -p '^4$' -T 10
+tmux -S "$SOCKET" capture-pane -p -J -t "$SESSION":0.0 -S -200
+tmux -S "$SOCKET" kill-session -t "$SESSION"
 ```
 
-After starting a session, tell the user how to monitor the session by giving them a command to copy paste:
+Right after starting a session, always print copy-pasteable monitor commands for the user
+(never `attach` from an agent shell — interactive attach hangs non-TTY tool calls):
 
-```
-To monitor this session yourself:
-  tmux -S "$SOCKET" attach -t claude-lldb
+```text
+To watch this session (read-only):
+  tmux -S "/tmp/claude-tmux-sockets/claude.sock" attach -r -t claude-py
 
-Or to capture the output once:
-  tmux -S "$SOCKET" capture-pane -p -J -t claude-lldb:0.0 -S -200
-```
-
-## Socket convention
-
-- Agents MUST place tmux sockets under `CLAUDE_TMUX_SOCKET_DIR` (defaults to `${TMPDIR:-/tmp}/claude-tmux-sockets`) and use `tmux -S "$SOCKET"` so we can enumerate/clean them. Create the dir first: `mkdir -p "$CLAUDE_TMUX_SOCKET_DIR"`.
-- Default socket path to use unless you must isolate further: `SOCKET="$CLAUDE_TMUX_SOCKET_DIR/claude.sock"`.
-
-## Targeting panes and naming
-
-- Target format: `{session}:{window}.{pane}`, defaults to `:0.0` if omitted. Keep names short (e.g., `claude-py`, `claude-gdb`).
-- Use `-S "$SOCKET"` consistently to stay on the private socket path. If you need user config, drop `-f /dev/null`; otherwise `-f /dev/null` gives a clean config.
-- Inspect: `tmux -S "$SOCKET" list-sessions`, `tmux -S "$SOCKET" list-panes -a`.
-
-## Finding sessions
-
-- List sessions on your active socket with metadata: `./scripts/find-sessions.sh -S "$SOCKET"`; add `-q partial-name` to filter.
-- Scan all sockets under the shared directory: `./scripts/find-sessions.sh --all` (uses `CLAUDE_TMUX_SOCKET_DIR` or `${TMPDIR:-/tmp}/claude-tmux-sockets`).
-
-## Sending input safely
-
-- Prefer literal sends to avoid shell splitting: `tmux -L "$SOCKET" send-keys -t target -l -- "$cmd"`
-- When composing inline commands, use single quotes or ANSI C quoting to avoid expansion: `tmux ... send-keys -t target -- $'python3 -m http.server 8000'`.
-- To send control keys: `tmux ... send-keys -t target C-c`, `C-d`, `C-z`, `Escape`, etc.
-
-## Watching output
-
-- Capture recent history (joined lines to avoid wrapping artifacts): `tmux -L "$SOCKET" capture-pane -p -J -t target -S -200`.
-- For continuous monitoring, poll with the helper script (below) instead of `tmux wait-for` (which does not watch pane output).
-- You can also temporarily attach to observe: `tmux -L "$SOCKET" attach -t "$SESSION"`; detach with `Ctrl+b d`.
-- When giving instructions to a user, **explicitly print a copy/paste monitor command** alongside the action don't assume they remembered the command.
-
-## Spawning Processes
-
-Some special rules for processes:
-
-- when asked to debug, use lldb by default
-- when starting a python interactive shell, always set the `PYTHON_BASIC_REPL=1` environment variable. This is very important as the non-basic console interferes with your send-keys.
-
-## Synchronizing / waiting for prompts
-
-- Use timed polling to avoid races with interactive tools. Example: wait for a Python prompt before sending code:
-  ```bash
-  ./scripts/wait-for-text.sh -t "$SESSION":0.0 -p '^>>>' -T 15 -l 4000
-  ```
-- For long-running commands, poll for completion text (`"Type quit to exit"`, `"Program exited"`, etc.) before proceeding.
-
-## Interactive tool recipes
-
-- **Python REPL**: `tmux ... send-keys -- 'python3 -q' Enter`; wait for `^>>>`; send code with `-l`; interrupt with `C-c`. Always with `PYTHON_BASIC_REPL`.
-- **gdb**: `tmux ... send-keys -- 'gdb --quiet ./a.out' Enter`; disable paging `tmux ... send-keys -- 'set pagination off' Enter`; break with `C-c`; issue `bt`, `info locals`, etc.; exit via `quit` then confirm `y`.
-- **Other TTY apps** (ipdb, psql, mysql, node, bash): same pattern—start the program, poll for its prompt, then send literal text and Enter.
-
-## Cleanup
-
-- Kill a session when done: `tmux -S "$SOCKET" kill-session -t "$SESSION"`.
-- Kill all sessions on a socket: `tmux -S "$SOCKET" list-sessions -F '#{session_name}' | xargs -r -n1 tmux -S "$SOCKET" kill-session -t`.
-- Remove everything on the private socket: `tmux -S "$SOCKET" kill-server`.
-
-## Helper: wait-for-text.sh
-
-`./scripts/wait-for-text.sh` polls a pane for a regex (or fixed string) with a timeout. Works on Linux/macOS with bash + tmux + grep.
-
-```bash
-./scripts/wait-for-text.sh -t session:0.0 -p 'pattern' [-F] [-T 20] [-i 0.5] [-l 2000]
+To snapshot output once:
+  tmux -S "/tmp/claude-tmux-sockets/claude.sock" capture-pane -p -J -t claude-py:0.0 -S -200
 ```
 
-- `-t`/`--target` pane target (required)
-- `-p`/`--pattern` regex to match (required); add `-F` for fixed string
-- `-T` timeout seconds (integer, default 15)
-- `-i` poll interval seconds (default 0.5)
-- `-l` history lines to search from the pane (integer, default 1000)
-- Exits 0 on first match, 1 on timeout. On failure prints the last captured text to stderr to aid debugging.
+## 2. Core Conventions & Footguns
+
+- **Always use `-S "$SOCKET"`, never `-L "$SOCKET"`.** `-S` takes a filesystem path
+  (`$CLAUDE_TMUX_SOCKET_DIR/claude.sock`); `-L` takes a bare socket name and fails on paths
+  containing `/`. Keep all agent sockets under `CLAUDE_TMUX_SOCKET_DIR` (default
+  `${TMPDIR:-/tmp}/claude-tmux-sockets`) so sessions stay discoverable and easy to clean up.
+- **Use `-f /dev/null` when starting a new server** so a user's personal tmux keybindings,
+  status bars, or default-shell hooks do not alter pane behavior; drop `-f /dev/null` only if
+  the user explicitly asks for their own config.
+- **Target format:** `{session}:{window}.{pane}` (defaults to `:0.0`). Inspect layout with
+  `tmux -S "$SOCKET" list-sessions` and `tmux -S "$SOCKET" list-panes -a`, or use
+  `./scripts/find-sessions.sh -S "$SOCKET"` (`--all` scans every socket in `CLAUDE_TMUX_SOCKET_DIR`;
+  `-q <substring>` filters names).
+- **Send literal text with `-l --`, control keys without `-l`.** Passing `-l` prevents tmux
+  from interpreting words like `Enter`, `Space`, or `Escape` inside your payload as special
+  keys; follow it with a separate `Enter` send. Send signals/control keys without `-l`:
+  `tmux -S "$SOCKET" send-keys -t target C-c` (`C-d`, `C-z`, `Escape`). Quote inline commands
+  with single quotes or ANSI-C `$'...'` so the caller shell does not expand `$VAR`.
+- **PTY transport limit:** `send-keys` passes through the kernel PTY line discipline, which
+  interprets control bytes (`\x03`/`\x04`) and cannot transmit `\x00`. Use files or pipes
+  instead of `send-keys` whenever raw binary data is involved.
+- **Synchronize output with `wait-for-text.sh`, never `tmux wait-for`.** `tmux wait-for` is
+  a channel mutex, not a pane watcher. Always pass `-S "$SOCKET"` to `wait-for-text.sh` when
+  polling private-socket sessions, and capture output with `-p -J` (`-J` rejoins wrapped lines).
+
+## 3. Interactive Tool Recipes
+
+- **Python REPL / `ipdb`:** Always prefix `PYTHON_BASIC_REPL=1` (Python 3.13+'s interactive
+  PyREPL intercepts terminal control sequences and corrupts `send-keys`). Launch `python3 -q`,
+  poll for `^>>>`, send code via `-l --`, interrupt with `C-c`.
+- **LLDB (macOS / non-pwndbg debugging):** Launch `lldb -- ./a.out`, poll for `^\(lldb\)`,
+  interrupt with `C-c`, exit with `quit` (confirm `y` if prompted). For Linux ELF / `pwndbg` /
+  `pwntools` debugging, use the **`pwndbg`** skill instead.
+- **Database & language CLIs (`psql`, `mysql`, `sqlite3`, `node`, `ssh`, `bash`):** Start the
+  client, poll for its prompt regex via `wait-for-text.sh -S "$SOCKET"`, send one command with
+  `-l --` + `Enter`, poll for the next prompt, then `capture-pane -p -J`.
+
+## 4. Cleanup
+
+- Remove one finished session:
+  `tmux -S "$SOCKET" kill-session -t "$SESSION"`
+- Remove all sessions on your private socket:
+  `tmux -S "$SOCKET" list-sessions -F '#{session_name}' | xargs -r -n1 tmux -S "$SOCKET" kill-session -t`
+- Tear down the entire **private** socket server only when no agent session on `$SOCKET` is
+  still needed (`tmux -S "$SOCKET" kill-server`). Never run `kill-server` without `-S "$SOCKET"`,
+  as that destroys the user's personal tmux server.
+
+## Bundled Resources
+
+- [`scripts/wait-for-text.sh`](scripts/wait-for-text.sh) — Poll a pane until a regex or fixed string (`-F`) appears or timeout expires:
+  `./scripts/wait-for-text.sh -S "$SOCKET" -t session:0.0 -p 'pattern' [-F] [-T 15] [-i 0.5] [-l 1000]`
+  Exits `0` on match, `1` on timeout (printing the last captured lines to stderr).
+- [`scripts/find-sessions.sh`](scripts/find-sessions.sh) — Enumerate tmux sessions on a specific socket (`-S` / `-L`) or across all sockets in `CLAUDE_TMUX_SOCKET_DIR` (`--all`), with optional case-insensitive `-q <pattern>`.
