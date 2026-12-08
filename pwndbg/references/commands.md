@@ -24,7 +24,9 @@
 ```
 # --- 最稳妥（无 DWARF / stripped 均可用）---
 starti                     # PIE 先跑这一步加载基址
-breakrva 0x1196            # PIE：相对基址偏移下断（推荐！别名 brva）
+breakrva 0x1196            # PIE：相对主程序基址偏移下断（推荐！别名 brva）
+bmap clock 0x25fe          # 自定义 ld-linux 启动时：按目标映射 basename 取基址再 +rva（agent.gdb 内置）
+mbase clock                # 查看目标真实基址并写入 $mbase（不误返回 ld-linux 基址）
 break *0x401196            # 非 PIE / 已知运行时绝对地址
 tbreak *0x401196           # 一次性断点
 
@@ -45,8 +47,10 @@ catch syscall read write   # syscall 断点
 info breakpoints / delete N / disable N
 ```
 
-> **提示**：未运行程序时执行 `breakrva` 会报 `breakrva: The program is not being run.`（RC=7），必须先 `starti` 或 `entry`。
-> **stripped 二进制找 `main`**：`$P cmd 'entry'` → 看传给 `__libc_start_main` 的第一个参数（x86-64 为 `lea rdi, [rip + ...]` 后的 `$rdi`），或在 shell 里 `objdump -d ./chall` 取 RVA 后用 `starti` + `breakrva <rva>`。
+> **提示**：
+> - 未运行程序时执行 `breakrva` 会报 `breakrva: The program is not being run.`（RC=7），必须先 `starti` 或 `entry`。
+> - 用 `./ld-linux-x86-64.so.2 --library-path . ./clock` 启动时，`piebase` / `breakrva` 指向的是 `ld-linux` 而非 `./clock`！优先 `patchelf` 副本，否则在 `./clock` 已映射后用 `mbase clock` / `bmap clock 0x25fe`。
+> - **stripped 二进制找 `main`**：`$P cmd 'entry'` → 看传给 `__libc_start_main` 的第一个参数（x86-64 为 `lea rdi, [rip + ...]` 后的 `$rdi`），或在 shell 里 `objdump -d ./chall` 取 RVA 后用 `starti` + `breakrva <rva>`（`disass main` 在 stripped 上会报 `No symbol table is loaded.`，RC=7）。
 
 **静默日志断点**（用 `$P batch` 原子执行，不进入 `>` 子提示符，极省 token）：
 ```bash
@@ -95,7 +99,7 @@ EOF
 |---|---|
 | `checksec` | RELRO / Canary / NX / PIE / FORTIFY |
 | `got` / `gotplt` / `plt` | GOT 表及当前解析状态（未解析的指向 plt） |
-| `piebase` / `libc` / `ld` | 各模块基址 |
+| `piebase` / `mbase <name>` / `libc` / `ld` | 各模块基址（自定义 loader 下用 `mbase <目标名>`） |
 | `elfsections` | 段表 |
 | `info functions <regex>` / `info variables <regex>` | **必须带 regex** |
 | `rop --grep 'pop rdi'` | gadget 检索（较慢，带 grep） |

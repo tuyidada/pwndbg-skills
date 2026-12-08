@@ -36,9 +36,9 @@ pwndbg-skills/
 
 ## 核心特性
 
-- **增量输出 + 自动截断**：发命令前记录绝对光标行号（`history_size + cursor_y`），仅返回该命令产生的新输出并自动剥离首行 `pwndbg>...` 回显；超过 80 行截断显示，完整内容写入 `last.out` 供 `rg`/`last` 检索。
-- **启动降噪与四档 context**：`-ix assets/pre.gdb` + `DEBUGINFOD_URLS=""` 消除 debuginfod 警告，过滤 `tip of the day` 等启动样板；`assets/agent.gdb` 默认精简 context 为每段 ≤8 行，并提供 `ctx-quiet` / `ctx-slim` / `ctx-std` / `ctx-full` 一键切换。
-- **状态机与明确退出码**：自动区分 GDB prompt（不误判目标程序的 `> ` 提示符）、程序运行中、分页器、`(y or n)` 确认、窗口死亡与 GDB/pwndbg 报错，不在 prompt 时拒绝误发命令。
+- **增量输出 + 自动截断**：发命令前记录绝对光标行号（`history_size + cursor_y`），仅返回该命令产生的新输出并自动剥离首行 `pwndbg>...` 回显；超过 80 行截断显示，完整内容写入 `last.out` 供 `rg`/`last` 检索，需要一次看全可加 `-n 250` 或 `-n 0`（不截断）。
+- **启动降噪、自定义 loader 支持与四档 context**：`-ix assets/pre.gdb` + `DEBUGINFOD_URLS=""` 消除 debuginfod 警告，过滤 `tip of the day` 等启动样板；`assets/agent.gdb` 默认精简 context 为每段 ≤8 行（提供 `ctx-quiet/slim/std/full` 切换），并内置 `mbase <name>` / `bmap <name> <rva>` 解决自定义 `ld-linux` 启动时 `piebase`/`breakrva` 指错对象的问题。
+- **状态机、防误复用与快速菜单输入**：自动区分 GDB prompt（不误判目标程序的 `> ` 提示符）、程序运行中、分页器、`(y or n)` 确认、窗口死亡与 GDB/pwndbg 报错；`start` 遇到不同目标时拒绝静默复用（RC=6，用 `start -f` 一键重启）；`input` 支持 `-e <regex>` 与 `-W` 秒返 RC=0，菜单交互不再逐行傻等超时。
 - **多行原子执行（`batch`）**：通过临时文件 + `source` 执行 `commands` / `define` / `python` 块，避免进入 GDB 的 `>` 子提示符。
 - **并发安全（`flock`）**：内置按 session 隔离的 `flock` 锁（含 `mkdir` 兼容回退），防止多 agent 或并行工具调用导致 mark / 输出串台；`int` 与只读查询不阻塞，`io` 窗口使用独立锁避免与 `wait` 死锁。
 - **与 `pwntools` 共享同一会话**：`context.terminal` + `context.gdb_binary` 把 `gdb.attach` / `gdb.debug` 拉进固定 `gdb` 窗口，脚本跑在同 session 的 `io` 窗口；`term` 保持存活以匹配 `wait_for_debugger` 契约，避免 `debugger exited` 竞态。
@@ -63,12 +63,13 @@ chmod +x pwndbg/scripts/pwndbg.sh pwndbg/scripts/pwndbg-gdb \
 ```bash
 P=./pwndbg/scripts/pwndbg.sh
 
-$P start ./chall              # 创建 agent-pwndbg 并启动 gdb（同时打印人类监视命令）
+$P start ./chall              # 创建 agent-pwndbg 并启动 gdb（切换新目标用 start -f ./other 或先 stop）
 $P cmd 'checksec'             # 仅返回纯输出，不含命令回显
 $P cmd 'starti'               # PIE / 无 DWARF / stripped 通用起步
-$P cmd 'breakrva 0x1234'      # PIE 相对偏移下断（非 PIE 用 break *0x401234）
+$P cmd 'breakrva 0x1234'      # PIE 相对偏移下断（自定义 ld-linux 启动时改用 bmap <目标名> <rva>）
 $P cmd -T 3 'continue'        # 若程序停在 "> " 等 stdin，返回 RC=2
-$P input '1'                  # 向正在运行的被调程序喂 stdin
+$P input -e '(> |Size:)' '1'  # 菜单交互：匹配提示立刻返回 RC=0（或用 -W 不等待；原始二进制 payload 用 pwntools）
+$P cmd -n 0 'vmmap'           # 需要完整大输出时用 -n 0 临时关闭 80 行截断（或事后查 $P last）
 $P cmd 'context'              # 查看精简后的寄存器/反汇编/栈/调用栈
 $P int                        # 卡住或刷屏时发送 Ctrl-C 打断
 $P stop                       # 退出 gdb 并清理 agent-pwndbg 会话

@@ -44,6 +44,8 @@ p.sendlineafter(b'> ', b'1')
 ```
 - `gdb.attach` 会阻塞到 gdb 真正附加上目标进程（`TracerPid != 0`）为止，之后脚本继续往下跑。
 - PIE 二进制优先用 `breakrva <rva>`；非 PIE 用 `b *0x401234`；有符号无 DWARF 用 `b *&main` 或 `b *((char*)&main + 42)`（不要写 `b *main+42`，无 DWARF 时 `b main` 也可能报 `Function "main" not defined`）。
+- **自定义 loader / libc 场景**：若用 `process(['./ld-linux-x86-64.so.2', '--library-path', '.', './clock'])` 启动，`piebase` 和 `breakrva` 指向的是 `ld-linux` 而不是 `./clock`！首选对副本 `patchelf --set-interpreter ./ld-linux-x86-64.so.2 --set-rpath . ./clock_patched`；若不改二进制，`gdb.attach` 附加后 `./clock` 已映射，直接在 `gdbscript` 中用 `bmap clock 0x25fe`（`agent.gdb` 内置命令，精确按目标映射名计算基址）。
+- **原始二进制 payload（含 `\x00` / 控制字符 / 换行 / 长字节）**：不要通过 `$P input` / `$P io` 键盘输入，一律用 pwntools 的 `p.send(...)` / `p.sendline(...)` 走原生管道发送。
 
 ### b) 从第一条指令开始调试
 ```python

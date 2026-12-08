@@ -41,9 +41,78 @@ for _c in _AGENT_SETTINGS:
         if not _already:
             print("[agent.gdb] skipped: %s (%s)" % (_c, _e))
 
+import os
+
+class _MBaseCmd(gdb.Command):
+    """Find lowest base address of a mapping: mbase <substring>"""
+    def __init__(self):
+        super().__init__("mbase", gdb.COMMAND_STATUS)
+
+    @staticmethod
+    def find_base(substr):
+        inf = gdb.selected_inferior()
+        if not inf or inf.pid <= 0:
+            raise gdb.GdbError("mbase: The program is not being run.")
+        entries = []
+        maps_path = "/proc/%d/maps" % inf.pid
+        try:
+            with open(maps_path, "r") as f:
+                for line in f:
+                    parts = line.strip().split(None, 5)
+                    if len(parts) < 6:
+                        continue
+                    entries.append((int(parts[0].split("-")[0], 16), parts[5]))
+        except OSError:
+            out = gdb.execute("info proc mappings", to_string=True)
+            for line in out.splitlines():
+                parts = line.strip().split()
+                if len(parts) >= 5 and parts[0].startswith("0x"):
+                    entries.append((int(parts[0], 16), parts[-1]))
+        # Prefer basename match first so e.g. /dir/clock/ld-linux.so does not match 'clock'
+        matches = [(a, p) for a, p in entries if substr in os.path.basename(p)]
+        if not matches:
+            matches = [(a, p) for a, p in entries if substr in p]
+        if not matches:
+            raise gdb.GdbError(
+                "mbase: Cannot find mapping '%s' (if started via ld-linux at starti, continue until target is mapped or use patchelf)." % substr
+            )
+        best_addr, best_path = min(matches, key=lambda x: x[0])
+        return best_addr, best_path
+
+    def invoke(self, arg, from_tty):
+        substr = arg.strip()
+        if not substr:
+            raise gdb.GdbError("usage: mbase <mapping-substring>")
+        base, path = self.find_base(substr)
+        gdb.set_convenience_variable("mbase", base)
+        print("mbase(%s) = %#x  [%s]  (stored in $mbase)" % (substr, base, path))
+
+class _BMapCmd(gdb.Command):
+    """Set breakpoint at <mapping-base> + <rva>: bmap <mapping-substring> <rva>"""
+    def __init__(self):
+        super().__init__("bmap", gdb.COMMAND_BREAKPOINTS)
+
+    def invoke(self, arg, from_tty):
+        parts = arg.strip().split()
+        if len(parts) != 2:
+            raise gdb.GdbError("usage: bmap <mapping-substring> <rva>")
+        substr, rva_s = parts
+        base, path = _MBaseCmd.find_base(substr)
+        try:
+            rva = int(rva_s, 0)
+        except ValueError:
+            raise gdb.GdbError("bmap: Invalid rva '%s'" % rva_s)
+        addr = base + rva
+        print("bmap: %s (%#x) + %#x -> %#x" % (path, base, rva, addr))
+        gdb.execute("break *%#x" % addr)
+
+if not _already:
+    _MBaseCmd()
+    _BMapCmd()
+
 gdb._agent_gdb_loaded = True
 if not _already:
-    print("[agent.gdb] profile loaded (ctx-quiet / ctx-slim / ctx-std / ctx-full)")
+    print("[agent.gdb] profile loaded (ctx-quiet / ctx-slim / ctx-std / ctx-full | mbase / bmap)")
 end
 
 # ---- context profiles: switch verbosity in one command ----

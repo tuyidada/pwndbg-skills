@@ -6,12 +6,12 @@
 # so every call costs only as many tokens as the command actually printed.
 #
 # Subcommands (run `pwndbg.sh help` for details):
-#   start [gdb args...]     create session + launch gdb with pre.gdb + agent.gdb
+#   start [-f] [gdb args..] create session + launch gdb (-f restarts even if target exists)
 #   cmd   "<gdb cmd>"       run one gdb command, print only its output (strips echo)
 #   batch [-f file]         run multi-line gdb commands via `source` (commands/define/python)
 #   wait                    wait for the prompt to come back, print new output
 #   int                     send Ctrl-C (interrupt inferior), wait for prompt
-#   input "<text>"          type a line into the pane (inferior stdin) + Enter
+#   input [-e re|-W] "<tx>" type printable text + Enter to inferior stdin (-e expect, -W no-wait)
 #   keys  <tmux keys...>    raw send-keys (e.g. `keys q Enter`, `keys y Enter`)
 #   status                  prompt | running | pager | confirm | dead | none
 #   tail  [N]               last N visible/history lines (default 40)
@@ -190,14 +190,26 @@ has_gdb_error() {
   printf '%s\n' "$text" | grep -Eq \
     -e '^Undefined (command|info command|show command|set command|maintenance):' \
     -e '^Ambiguous (command|info command|set command):' \
+    -e '^No symbol table is loaded\.' \
     -e '^No symbol ".*" in current context\.' \
     -e '^Function ".*" not defined\.' \
+    -e '^No function contains ' \
+    -e '^Cannot find bounds of current function' \
     -e 'has unknown (type|return type);' \
     -e '^Invalid cast\.' \
     -e '^A syntax error in expression,' \
+    -e '^Junk at end of ' \
+    -e '^Unmatched (single|double) quote\.' \
+    -e '^Unterminated string' \
+    -e '^Attempt to (dereference|extract|use a type name)' \
+    -e '^There is no member named ' \
+    -e '^Left operand of assignment is not an lvalue\.' \
     -e '(^|^(0x[0-9a-fA-F]+|[a-zA-Z0-9_-]+):[[:blank:]]+)Cannot access memory at address ' \
     -e '(^|^[a-zA-Z0-9_-]+:[[:blank:]]+)The program is not being run\.' \
     -e '(^|^[a-zA-Z0-9_-]+:[[:blank:]]+)No executable file specified\.' \
+    -e "^You can't do that without a process to debug\." \
+    -e "^Don't know how to run\." \
+    -e '^Target does not support ' \
     -e '^No registers\.' \
     -e '^No stack\.' \
     -e '^No frame is currently selected\.' \
@@ -257,11 +269,12 @@ emit_since_mark() {
 
   [[ -n "$out" ]] || return 0
   n=$(printf '%s\n' "$out" | wc -l)
-  if (( n > MAXLINES )); then
+  if (( MAXLINES > 0 && n > MAXLINES )); then
     local head=$((MAXLINES * 2 / 3)) tl=$((MAXLINES / 3))
+    (( head < 1 )) && head=1
     printf '%s\n' "$out" | head -n "$head"
-    echo "... [$((n - head - tl)) lines omitted; full text: $STATE_DIR/last.out — grep it instead of re-running] ..."
-    printf '%s\n' "$out" | tail -n "$tl"
+    echo "... [$((n - head - tl)) lines omitted (total $n); full text: $STATE_DIR/last.out — use 'last 1,100p', 'rg <pat> $STATE_DIR/last.out', or re-run with '-n 250' / '-n 0'] ..."
+    (( tl > 0 )) && printf '%s\n' "$out" | tail -n "$tl"
   else
     printf '%s\n' "$out"
   fi
@@ -347,16 +360,30 @@ spawn_gdb_window() {
 
 cmd_start() {
   command -v tmux >/dev/null || die "tmux not found"
+  local fresh=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -f|--fresh) fresh=1; shift ;;
+      --) shift; break ;;
+      *) break ;;
+    esac
+  done
   mkdir -p "$SOCKET_DIR" "$STATE_DIR"
-  if have_window; then
-    if ! pane_dead; then
-      echo "[pwndbg.sh] session $SESSION already exists (state: $(state)). Reusing it. Use 'stop' first for a fresh one."
-      return 0
+  local new_sig="$*"
+  if (( fresh == 0 )) && have_window && ! pane_dead; then
+    local old_sig=""
+    old_sig="$(cat "$STATE_DIR/start_args" 2>/dev/null || true)"
+    if [[ -n "$new_sig" && "$new_sig" != "$old_sig" ]]; then
+      echo "[pwndbg.sh] refusing: session $SESSION already has a live gdb window (started with: '${old_sig:-<none>}'). Run 'stop' first or use 'start -f $new_sig' to restart."
+      return 6
     fi
+    echo "[pwndbg.sh] session $SESSION already exists (state: $(state)). Reusing it. Use 'start -f ...' or 'stop' for a fresh one."
+    return 0
   fi
   local q="" a
   for a in "$@"; do q+=" $(printf '%q' "$a")"; done
   spawn_gdb_window "exec env DEBUGINFOD_URLS= PWNDBG_NO_AUTOUPDATE=1 $(printf '%q' "$GDB_BIN") -q -ix $(printf '%q' "$PRE_PROFILE") -x $(printf '%q' "$PROFILE")$q"
+  printf '%s' "$new_sig" > "$STATE_DIR/start_args"
   TIMEOUT=$(( TIMEOUT < 30 ? 30 : TIMEOUT ))
   wait_prompt; local rc=$?
   report "$rc" startup
@@ -434,9 +461,57 @@ cmd_int() {
   report "$rc" plain
 }
 
+# Wait for gdb prompt OR (when $1 is non-empty) a regex appearing in NEW inferior output
+# below the saved mark line (so an old '> ' on the mark line never false-matches).
+wait_prompt_or_expect() {
+  local expect_re="$1" deadline mark cur st h y start new_txt
+  deadline=$(( $(date +%s) + TIMEOUT ))
+  mark=$(load_mark)
+  while :; do
+    st=$(state)
+    case "$st" in
+      prompt)
+        cur=$(abs_cursor)
+        if (( cur > mark )); then return 0; fi ;;
+      pager)   return 3 ;;
+      confirm) return 4 ;;
+      dead|none) return 5 ;;
+    esac
+    if [[ -n "$expect_re" ]]; then
+      h=$(hist_size); y=$(t display-message -p -t "$TARGET" '#{cursor_y}')
+      start=$((mark - h + 1))
+      if (( y >= start )); then
+        new_txt="$(t capture-pane -p -J -t "$TARGET" -S "$start" -E "$y")"
+        if printf '%s\n' "$new_txt" | grep -Eq -- "$expect_re"; then
+          return 10
+        fi
+      fi
+    fi
+    (( $(date +%s) >= deadline )) && return 2
+    sleep "$INTERVAL"
+  done
+}
+
+# Send one printable ASCII line + Enter to the running inferior's stdin.
+# Options:
+#   -e <regex>  return RC=0 immediately once new inferior output matches <regex> (fast menu nav)
+#   -W          no-wait: send, settle 0.2s, print output, return RC=0 even if inferior stays running
+#   -T <sec>    prompt/expect timeout (default 2)
+#   -n <lines>  max printed lines (0 = unlimited)
 cmd_input() {
-  TIMEOUT=3
-  parse_opts "$@"
+  TIMEOUT=2
+  local expect_re="" nowait=0
+  ARGS=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -T) TIMEOUT="$2"; shift 2 ;;
+      -n) MAXLINES="$2"; shift 2 ;;
+      -e|--expect) expect_re="$2"; shift 2 ;;
+      -W|--no-wait) nowait=1; shift ;;
+      --) shift; ARGS+=("$@"); break ;;
+      *) ARGS+=("$1"); shift ;;
+    esac
+  done
   have_window || die "no gdb window in session $SESSION; run start first"
   if [[ "$(state)" == prompt ]]; then
     echo "[pwndbg.sh] refusing: gdb is at its prompt, so this text would be run as a gdb command. Use 'cmd' for gdb commands; 'input' is for the inferior's stdin while it is running."
@@ -445,7 +520,32 @@ cmd_input() {
   save_mark
   t send-keys -t "$TARGET" -l -- "${ARGS[*]}"
   t send-keys -t "$TARGET" Enter
-  wait_prompt; report $? plain
+  if (( nowait == 1 )); then
+    sleep 0.2
+    local st; st=$(state)
+    case "$st" in
+      prompt)  report 0 plain; return $? ;;
+      pager)   report 3 plain; return $? ;;
+      confirm) report 4 plain; return $? ;;
+      dead|none) report 5 plain; return $? ;;
+      *)
+        emit_since_mark incl plain
+        echo "[pwndbg.sh] sent (inferior still running)"
+        return 0 ;;
+    esac
+  fi
+  wait_prompt_or_expect "$expect_re"; local rc=$?
+  if (( rc == 10 )); then
+    emit_since_mark incl plain
+    echo "[pwndbg.sh] matched -e '$expect_re' (inferior still running)"
+    return 0
+  fi
+  if (( rc == 2 )) && [[ -z "$expect_re" ]]; then
+    emit_since_mark incl plain
+    echo "[pwndbg.sh] STILL RUNNING after ${TIMEOUT}s (no gdb prompt). For menu prompts that stay running, use 'input -e \"<prompt>\" ...' or 'input -W ...'."
+    return 2
+  fi
+  report "$rc" plain
 }
 
 cmd_keys() {
@@ -791,6 +891,7 @@ cmd_term() {
   local launch_script
   launch_script="$(build_term_launch "$@")" || die "failed to prepare term launch script"
   spawn_gdb_window "exec $(printf '%q' "$launch_script")"
+  printf '%s' "pwntools-term:$*" > "$STATE_DIR/start_args"
   local pane_id
   pane_id="$(gdb_pane_id)"
   [[ -n "$pane_id" && "$pane_id" != none ]] || exit 1
@@ -876,7 +977,10 @@ usage() { sed -n '2,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; cat <<EOF
 
 Options for cmd/batch/wait/int/input/wait-gdb:
   -T <sec>    prompt timeout (default $TIMEOUT)
-  -n <lines>  max printed lines (default $MAXLINES)
+  -n <lines>  max printed lines (default $MAXLINES; 0 = unlimited)
+Input-only options:
+  -e <regex>  return RC=0 as soon as new inferior output matches <regex>
+  -W          no-wait (0.2s settle, return RC=0 while inferior stays running)
 Env: PWNDBG_SESSION=$SESSION PWNDBG_SOCKET=$SOCKET PWNDBG_PROFILE=$PROFILE PWNDBG_LOCK_TIMEOUT=$LOCK_TIMEOUT
 Exit codes:
   0 prompt back (ok) | 2 still running | 3 pager | 4 confirm | 5 dead/missing

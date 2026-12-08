@@ -32,12 +32,12 @@ session    : agent-pwndbg
 
 ```bash
 P=./pwndbg/scripts/pwndbg.sh
-$P start ./chall                 # 建 session + 启动 gdb（自动加载 pre.gdb + agent.gdb，静默 debuginfod）
+$P start ./chall                 # 建 session + 启动 gdb（切换新目标时加 -f 或先 stop）
 $P cmd 'checksec'                # 一次一条 gdb 命令，仅返回纯输出（不含命令回显）
 $P cmd 'starti'                  # PIE / 无 DWARF / stripped 通用：先停在入口加载基址
-$P cmd 'breakrva 0x1234'         # PIE 相对偏移下断（非 PIE 用 break *0x401234）
+$P cmd 'breakrva 0x1234'         # PIE 相对偏移下断（自定义 ld-linux 启动时改用 bmap <目标名> <rva>）
 $P cmd -T 3 'continue'           # 可能等输入的命令给短超时
-$P input '1'                     # 程序停在 read() / "> " 等 stdin 时喂输入
+$P input -e '(> |Size:)' '1'     # 菜单交互：匹配下个提示秒返 RC=0（或用 -W 不等待；期望断下时不加 -e）
 $P status                        # prompt | running | pager | confirm | dead | none
 $P stop                          # 结束
 ```
@@ -62,9 +62,9 @@ $P stop                          # 结束
 
 1. **一次一条命令、串行调用**，不要用 `;` 或换行拼多条；脚本内置 `flock` 会话锁防止并行调用导致 mark/输出串台（默认等 60s，超时返回 RC=8；`int`/`status`/`tail`/`last`/`term` 不被 gdb 锁阻塞，`io` 用独立锁不会与 `wait` 死锁）。
 2. 需要多行 GDB 块（`commands ... end`、`define ... end`、`python ... end`）时用 `$P batch <<'EOF' ... EOF`（通过 `source` 原子执行），**不要**手动进入交互式 `>` 子提示符。
-3. 只用 `cmd`/`batch` 发 gdb 命令；`input` 只用于被调程序正在等 stdin 时；`keys` 只用于控制键/应答。
+3. 只用 `cmd`/`batch` 发 gdb 命令；`input` 仅用于被调程序等待**可打印 ASCII 文本**输入时（菜单导航用 `-e '<提示正则>'` 或 `-W` 秒返 RC=0，避免每行盲等超时；含 NUL / 控制字符 / 换行 / 长原始二进制 payload **严禁**用 `input`/`io`，必须改用 pwntools 管道或 `run < payload.bin`）；`keys` 只用于控制键/应答。
 4. 别 attach、别 `kill-server`、别动非 `agent-` 前缀的 session（继承 tmux-guide 约定）。
-5. 输出被截断时：`rg -n 'pattern' /tmp/claude-tmux-sockets/agent-pwndbg.state/last.out` 或 `$P last 120,180p`，**不要**加大窗口重跑。
+5. 输出默认超过 80 行截断（防大输出爆上下文）；查看大段 `heap`/`vmmap`/`list` 时，优先用 `rg -n 'pattern' /tmp/claude-tmux-sockets/agent-pwndbg.state/last.out` 或 `$P last 120,180p`，确需一次看全则加 `-n 250` 或 `-n 0`（不截断）。
 6. `start` 启动时会自动通过 `-ix assets/pre.gdb` + `DEBUGINFOD_URLS=""` 关闭 debuginfod 警告，并加载 `assets/agent.gdb`（精简 context 为 `regs disasm code stack backtrace`、每段≤8行）；`start` 仅打印有效启动信息，完整原始日志在 `last.out`。
 
 ## 2. 命令优先级（先用便宜的、信息密度高的）
@@ -74,7 +74,7 @@ $P stop                          # 结束
 | 目的 | 首选 | 避免 |
 |---|---|---|
 | 二进制概况 | `checksec`、`info functions <regex>`、`got` | 不带过滤的 `info functions`（几千行） |
-| 断点（无 DWARF/stripped 稳妥写法） | PIE：`starti` → `breakrva 0x1234`；非 PIE：`break *0x401234`；有符号无 DWARF：`break *&main` 或 `break *((char*)&main + 42)` | 直接 `break *main+42`（无 DWARF 报 `has unknown type`）；无 DWARF 直接 `break main`（可能报 `Function "main" not defined`）；未确认符号存在就 `break <name>` |
+| 断点（无 DWARF/stripped/自定义 loader） | PIE：`starti` → `breakrva 0x1234`；自定义 `ld-linux` 启动：`bmap <目标名> 0x1234`（或先 `patchelf`）；非 PIE：`break *0x401234`；有符号无 DWARF：`break *&main` / `break *((char*)&main + 42)` | 直接 `break *main+42`（无 DWARF 报 `has unknown type`）；无 DWARF 直接 `break main`；自定义 `ld-linux` 启动时直接用 `piebase`/`breakrva`（会指到 `ld-linux`！） |
 | 内存布局 | `vmmap`、`vmmap <addr>`、`xinfo <addr>` | `info proc mappings`（无权限/对齐差） |
 | 当前状态 | `context`（或 `ctx-slim` 后 `context`） | 连续多次 `info registers` |
 | 看内存 | `telescope <addr> 12`、`hexdump <addr> 64`、`x/8gx` | `x/1000gx`、无长度的 hexdump |
@@ -84,7 +84,7 @@ $P stop                          # 结束
 | 堆 | `bins`、`pipe heap \| grep -c Allocated`、`vis_heap_chunks <n>`、`malloc_chunk <addr>`、`try_free <addr>` | 大堆上直接 `vis_heap_chunks` 不限数量 |
 | 搜索 | `search -t string 'xxx'`、`search -8 0x... <mapping>` | 全地址空间无类型搜索 |
 | 偏移 | `cyclic 200` / `cyclic -l <value>`、`distance a b`、`p/x $rsp - <addr>` | 手数字节 |
-| 符号/基址 | `piebase`、`libc`、`p &symbol`、`info symbol <addr>` | 猜基址 |
+| 符号/基址 | `piebase`、`mbase <目标名>`（自定义 loader 下取真实基址）、`libc`、`p &symbol`、`info symbol <addr>` | 猜基址或在 `ld-linux` 下误信 `piebase` |
 
 **降噪技巧**
 - 单步很多次 / 断点在循环里：先 `cmd ctx-quiet`，结束后 `cmd ctx-std`；需要时手动 `context regs` 或 `context disasm`。
@@ -146,8 +146,10 @@ gdb.attach(p, gdbscript='breakrva 0x1234\ncontinue')             # PIE 用 break
 
 ## 6. 常见坑
 
-- **无 DWARF / stripped 断点**：无 DWARF 时 `break main` 也可能报 `Function "main" not defined.`，`break *main+42` 会报 `'main' has unknown type`（均为 RC=7）。PIE 一律优先 `starti` + `breakrva <rva>`，非 PIE 用 `break *0x...`，有符号表无 DWARF 用 `break *&main` 或 `break *((char*)&main + 42)`；若 `info functions <regex>` 只返回表头无函数行，说明没有匹配符号，改用 `entry` 或 `objdump -d` 取 RVA。
-- `start` 时 session 已存在会**复用**（不会重启）；需要干净环境先 `stop`。
+- **自定义 loader / libc 启动陷阱**：用 `./ld-linux-x86-64.so.2 --library-path . ./chall` 启动时，Linux/GDB 认为主程序是 `ld-linux`，因此 `piebase` 返回 loader 基址、`breakrva` 会下到 loader 内（如 `_dl_catch_exception`）。首选对副本执行 `patchelf --set-interpreter ./ld-linux... --set-rpath . ./chall_patched`；若必须直接用 `ld-linux` 启动，等目标映射后用 `agent.gdb` 内置的 `mbase <目标名>` / `bmap <目标名> <rva>`（按映射 basename 精确取目标基址，不误命中 `ld-linux`）。
+- **二进制原始 payload**：`input` / `io` 走的是 tmux TTY（`send-keys`），无法安全发送 `\x00`、`\x03`/`\x04`、多行或 256B 原始字节；涉及二进制 payload 一律改用 pwntools（`p.send(...)`），或落盘后 `$P cmd 'run < /tmp/in.bin'`。
+- **无 DWARF / stripped 断点**：无 DWARF 时 `break main` 也可能报 `Function "main" not defined.`，`break *main+42` 会报 `'main' has unknown type`，`disass main` 会报 `No symbol table is loaded.`（均为 RC=7）。PIE 一律优先 `starti` + `breakrva <rva>`（自定义 loader 用 `bmap`），非 PIE 用 `break *0x...`，有符号表无 DWARF 用 `break *&main` 或 `break *((char*)&main + 42)`；若 `info functions <regex>` 只返回表头无函数行，说明没有匹配符号，改用 `entry` 或 `objdump -d` 取 RVA。
+- **切换目标**：`start` 遇到已存活的 gdb 窗口且参数不同时会拒绝执行（RC=6），防止静默复用旧目标；切换目标用 `$P start -f <新目标>` 或先 `$P stop`。
 - 首次加载 pwndbg 较慢，`start` 默认等 30s；超时就 `$P wait -T 30`。
 - 程序 fork：先 `cmd 'set follow-fork-mode child'` / `'set detach-on-fork off'` 再运行。
 - 关闭 ASLR 是 gdb 默认行为（`disable-randomization on`）；与远程/pwntools 普通运行的地址不同，计算偏移时用 `piebase`/`libc` 基址相对值。
