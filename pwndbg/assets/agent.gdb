@@ -68,10 +68,23 @@ class _MBaseCmd(gdb.Command):
                 parts = line.strip().split()
                 if len(parts) >= 5 and parts[0].startswith("0x"):
                     entries.append((int(parts[0], 16), parts[-1]))
-        # Prefer basename match first so e.g. /dir/clock/ld-linux.so does not match 'clock'
-        matches = [(a, p) for a, p in entries if substr in os.path.basename(p)]
-        if not matches:
-            matches = [(a, p) for a, p in entries if substr in p]
+        # Exclude kernel pseudo-mappings ([vvar_vclock], [vdso], [stack], [heap], etc.)
+        # unless the caller explicitly asked for a bracketed pseudo-mapping.
+        if not substr.startswith("["):
+            entries = [(a, p) for a, p in entries if not (p.startswith("[") and p.endswith("]"))]
+
+        if "/" in substr:
+            # Caller passed a path/suffix (e.g. `/clock`, `./clock`, `/dir/clock`):
+            # match only full path or path suffix, never a parent directory of another lib.
+            norm = substr[1:] if substr.startswith("./") else substr
+            matches = [(a, p) for a, p in entries if p == norm or p.endswith(norm)]
+        else:
+            # Bare name (e.g. `clock`, `libc`): match ONLY against basename so parent dirs
+            # like `/dir/clock/ld-linux-x86-64.so.2` never false-match `clock`.
+            matches = [(a, p) for a, p in entries if os.path.basename(p) == substr]
+            if not matches:
+                matches = [(a, p) for a, p in entries if substr in os.path.basename(p)]
+
         if not matches:
             raise gdb.GdbError(
                 "mbase: Cannot find mapping '%s' (if started via ld-linux at starti, continue until target is mapped or use patchelf)." % substr

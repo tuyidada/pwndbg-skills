@@ -60,7 +60,7 @@ $P stop                          # 结束
 
 ### 规则
 
-1. **一次一条命令、串行调用**，不要用 `;` 或换行拼多条；脚本内置 `flock` 会话锁防止并行调用导致 mark/输出串台（默认等 60s，超时返回 RC=8；`int`/`status`/`tail`/`last`/`term` 不被 gdb 锁阻塞，`io` 用独立锁不会与 `wait` 死锁）。
+1. **一次一条命令、串行调用**，不要用 `;` 拼多条，也**不要用 `&&` 直接串联可能返回 RC=2 的命令**（`cmd 'run'`/`continue`/`wait` 在目标停在自身 `> ` 提示符时返回 RC=2 属正常现象；自动化脚本需显式检查退出码，或对菜单提示符用 `$P wait -e '> '` / `$P input -e '> '` 使其返回 RC=0）。脚本内置 `flock` 会话锁防止并行调用导致 mark/输出串台（默认等 60s，超时返回 RC=8；`int`/`status`/`tail`/`last`/`term` 不被 gdb 锁阻塞，`io` 用独立锁不会与 `wait` 死锁）。
 2. 需要多行 GDB 块（`commands ... end`、`define ... end`、`python ... end`）时用 `$P batch <<'EOF' ... EOF`（通过 `source` 原子执行），**不要**手动进入交互式 `>` 子提示符。
 3. 只用 `cmd`/`batch` 发 gdb 命令；`input` 仅用于被调程序等待**可打印 ASCII 文本**输入时（菜单导航用 `-e '<提示正则>'` 或 `-W` 秒返 RC=0，避免每行盲等超时；含 NUL / 控制字符 / 换行 / 长原始二进制 payload **严禁**用 `input`/`io`，必须改用 pwntools 管道或 `run < payload.bin`）；`keys` 只用于控制键/应答。
 4. 别 attach、别 `kill-server`、别动非 `agent-` 前缀的 session（继承 tmux-guide 约定）。
@@ -146,7 +146,7 @@ gdb.attach(p, gdbscript='breakrva 0x1234\ncontinue')             # PIE 用 break
 
 ## 6. 常见坑
 
-- **自定义 loader / libc 启动陷阱**：用 `./ld-linux-x86-64.so.2 --library-path . ./chall` 启动时，Linux/GDB 认为主程序是 `ld-linux`，因此 `piebase` 返回 loader 基址、`breakrva` 会下到 loader 内（如 `_dl_catch_exception`）。首选对副本执行 `patchelf --set-interpreter ./ld-linux... --set-rpath . ./chall_patched`；若必须直接用 `ld-linux` 启动，等目标映射后用 `agent.gdb` 内置的 `mbase <目标名>` / `bmap <目标名> <rva>`（按映射 basename 精确取目标基址，不误命中 `ld-linux`）。
+- **自定义 loader / libc 启动陷阱**：用 `./ld-linux-x86-64.so.2 --library-path . ./chall` 启动时，Linux/GDB 认为主程序是 `ld-linux`，因此 `piebase` 返回 loader 基址、`breakrva` 会下到 loader 内（如 `_dl_catch_exception`）。首选对副本执行 `patchelf --set-interpreter ./ld-linux... --set-rpath . ./chall_patched`；若必须直接用 `ld-linux` 启动，须**等目标已映射后**再用 `agent.gdb` 内置的 `mbase <目标名>` / `bmap <目标名> <rva>`（已自动排除 `[vvar_vclock]`/`[vdso]`/`[stack]`/`[heap]` 等伪映射且只匹配文件名 basename，未映射时会报 RC=7；也可写带路径后缀的形式如 `mbase /clock`）。
 - **二进制原始 payload**：`input` / `io` 走的是 tmux TTY（`send-keys`），无法安全发送 `\x00`、`\x03`/`\x04`、多行或 256B 原始字节；涉及二进制 payload 一律改用 pwntools（`p.send(...)`），或落盘后 `$P cmd 'run < /tmp/in.bin'`。
 - **无 DWARF / stripped 断点**：无 DWARF 时 `break main` 也可能报 `Function "main" not defined.`，`break *main+42` 会报 `'main' has unknown type`，`disass main` 会报 `No symbol table is loaded.`（均为 RC=7）。PIE 一律优先 `starti` + `breakrva <rva>`（自定义 loader 用 `bmap`），非 PIE 用 `break *0x...`，有符号表无 DWARF 用 `break *&main` 或 `break *((char*)&main + 42)`；若 `info functions <regex>` 只返回表头无函数行，说明没有匹配符号，改用 `entry` 或 `objdump -d` 取 RVA。
 - **切换目标**：`start` 遇到已存活的 gdb 窗口且参数不同时会拒绝执行（RC=6），防止静默复用旧目标；切换目标用 `$P start -f <新目标>` 或先 `$P stop`。

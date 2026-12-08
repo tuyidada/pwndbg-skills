@@ -49,7 +49,7 @@ info breakpoints / delete N / disable N
 
 > **提示**：
 > - 未运行程序时执行 `breakrva` 会报 `breakrva: The program is not being run.`（RC=7），必须先 `starti` 或 `entry`。
-> - 用 `./ld-linux-x86-64.so.2 --library-path . ./clock` 启动时，`piebase` / `breakrva` 指向的是 `ld-linux` 而非 `./clock`！优先 `patchelf` 副本，否则在 `./clock` 已映射后用 `mbase clock` / `bmap clock 0x25fe`。
+> - 用 `./ld-linux-x86-64.so.2 --library-path . ./clock` 启动时，`piebase` / `breakrva` 指向的是 `ld-linux` 而非 `./clock`！优先 `patchelf` 副本，否则在 `./clock` 已映射后用 `mbase clock`（或 `mbase /clock`）/`bmap clock 0x25fe`（已自动过滤 `[vvar_vclock]` 等伪映射，未映射时报错返回 RC=7）。
 > - **stripped 二进制找 `main`**：`$P cmd 'entry'` → 看传给 `__libc_start_main` 的第一个参数（x86-64 为 `lea rdi, [rip + ...]` 后的 `$rdi`），或在 shell 里 `objdump -d ./chall` 取 RVA 后用 `starti` + `breakrva <rva>`（`disass main` 在 stripped 上会报 `No symbol table is loaded.`，RC=7）。
 
 **静默日志断点**（用 `$P batch` 原子执行，不进入 `>` 子提示符，极省 token）：

@@ -9,7 +9,7 @@
 #   start [-f] [gdb args..] create session + launch gdb (-f restarts even if target exists)
 #   cmd   "<gdb cmd>"       run one gdb command, print only its output (strips echo)
 #   batch [-f file]         run multi-line gdb commands via `source` (commands/define/python)
-#   wait                    wait for the prompt to come back, print new output
+#   wait  [-e re] [-T s]    wait for gdb prompt (or -e inferior regex), print new output
 #   int                     send Ctrl-C (interrupt inferior), wait for prompt
 #   input [-e re|-W] "<tx>" type printable text + Enter to inferior stdin (-e expect, -W no-wait)
 #   keys  <tmux keys...>    raw send-keys (e.g. `keys q Enter`, `keys y Enter`)
@@ -446,7 +446,28 @@ cmd_batch() {
 }
 
 cmd_wait() {
-  parse_opts "$@"
+  local expect_re=""
+  ARGS=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -T) TIMEOUT="$2"; shift 2 ;;
+      -n) MAXLINES="$2"; shift 2 ;;
+      -e|--expect) expect_re="$2"; shift 2 ;;
+      --) shift; ARGS+=("$@"); break ;;
+      *) ARGS+=("$1"); shift ;;
+    esac
+  done
+  have_window || die "no gdb window in session $SESSION; run start first"
+  if [[ -n "$expect_re" ]]; then
+    wait_prompt_or_expect "$expect_re"; local rc=$?
+    if (( rc == 10 )); then
+      emit_since_mark incl plain
+      echo "[pwndbg.sh] matched -e '$expect_re' (inferior still running)"
+      return 0
+    fi
+    report "$rc" plain
+    return $?
+  fi
   wait_prompt; report $? plain
 }
 
@@ -479,7 +500,9 @@ wait_prompt_or_expect() {
     esac
     if [[ -n "$expect_re" ]]; then
       h=$(hist_size); y=$(t display-message -p -t "$TARGET" '#{cursor_y}')
-      start=$((mark - h + 1))
+      local eff_mark="$mark"
+      (( eff_mark < 0 )) && eff_mark=-1
+      start=$((eff_mark - h + 1))
       if (( y >= start )); then
         new_txt="$(t capture-pane -p -J -t "$TARGET" -S "$start" -E "$y")"
         if printf '%s\n' "$new_txt" | grep -Eq -- "$expect_re"; then
@@ -978,9 +1001,9 @@ usage() { sed -n '2,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; cat <<EOF
 Options for cmd/batch/wait/int/input/wait-gdb:
   -T <sec>    prompt timeout (default $TIMEOUT)
   -n <lines>  max printed lines (default $MAXLINES; 0 = unlimited)
-Input-only options:
-  -e <regex>  return RC=0 as soon as new inferior output matches <regex>
-  -W          no-wait (0.2s settle, return RC=0 while inferior stays running)
+Wait/Input options:
+  -e <regex>  return RC=0 as soon as new inferior output matches <regex> (wait / input)
+  -W          no-wait: 0.2s settle, return RC=0 while inferior stays running (input only)
 Env: PWNDBG_SESSION=$SESSION PWNDBG_SOCKET=$SOCKET PWNDBG_PROFILE=$PROFILE PWNDBG_LOCK_TIMEOUT=$LOCK_TIMEOUT
 Exit codes:
   0 prompt back (ok) | 2 still running | 3 pager | 4 confirm | 5 dead/missing

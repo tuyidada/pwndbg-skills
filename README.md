@@ -38,7 +38,7 @@ pwndbg-skills/
 
 - **增量输出 + 自动截断**：发命令前记录绝对光标行号（`history_size + cursor_y`），仅返回该命令产生的新输出并自动剥离首行 `pwndbg>...` 回显；超过 80 行截断显示，完整内容写入 `last.out` 供 `rg`/`last` 检索，需要一次看全可加 `-n 250` 或 `-n 0`（不截断）。
 - **启动降噪、自定义 loader 支持与四档 context**：`-ix assets/pre.gdb` + `DEBUGINFOD_URLS=""` 消除 debuginfod 警告，过滤 `tip of the day` 等启动样板；`assets/agent.gdb` 默认精简 context 为每段 ≤8 行（提供 `ctx-quiet/slim/std/full` 切换），并内置 `mbase <name>` / `bmap <name> <rva>` 解决自定义 `ld-linux` 启动时 `piebase`/`breakrva` 指错对象的问题。
-- **状态机、防误复用与快速菜单输入**：自动区分 GDB prompt（不误判目标程序的 `> ` 提示符）、程序运行中、分页器、`(y or n)` 确认、窗口死亡与 GDB/pwndbg 报错；`start` 遇到不同目标时拒绝静默复用（RC=6，用 `start -f` 一键重启）；`input` 支持 `-e <regex>` 与 `-W` 秒返 RC=0，菜单交互不再逐行傻等超时。
+- **状态机、防误复用与快速菜单输入**：自动区分 GDB prompt（不误判目标程序的 `> ` 提示符）、程序运行中、分页器、`(y or n)` 确认、窗口死亡与 GDB/pwndbg 报错；`start` 遇到不同目标时拒绝静默复用（RC=6，用 `start -f` 一键重启）；`wait` 与 `input` 均支持 `-e <regex>`（`input` 另支持 `-W`），匹配菜单提示符立刻返 RC=0，自动化脚本可直接安全串联。
 - **多行原子执行（`batch`）**：通过临时文件 + `source` 执行 `commands` / `define` / `python` 块，避免进入 GDB 的 `>` 子提示符。
 - **并发安全（`flock`）**：内置按 session 隔离的 `flock` 锁（含 `mkdir` 兼容回退），防止多 agent 或并行工具调用导致 mark / 输出串台；`int` 与只读查询不阻塞，`io` 窗口使用独立锁避免与 `wait` 死锁。
 - **与 `pwntools` 共享同一会话**：`context.terminal` + `context.gdb_binary` 把 `gdb.attach` / `gdb.debug` 拉进固定 `gdb` 窗口，脚本跑在同 session 的 `io` 窗口；`term` 保持存活以匹配 `wait_for_debugger` 契约，避免 `debugger exited` 竞态。
@@ -128,7 +128,7 @@ $P io-tail 20                 # 查看脚本输出
 | 退出码 | 含义 | 常见下一步 |
 |---|---|---|
 | `0` | 回到 `pwndbg>` 且命令成功 | 读输出，继续 |
-| `2` | 超时仍在运行 | 判断等输入（`input` / 驱动 `io`）、继续等（`wait`）或打断（`int`） |
+| `2` | 超时仍在运行 | 切勿直接 `&&` 串后续命令；按情况等输入（`input -e`/`-W` 或驱动 `io`）、继续等（`wait -e '<提示>'`）或打断（`int`） |
 | `3` | 触发分页器 `--Type <RET>` | `keys q Enter` |
 | `4` | 出现 `(y or n)` 确认提示 | `keys y Enter` 或 `keys n Enter` |
 | `5` | gdb 窗口已退出或会话不存在 | `tail 30` 看原因，再 `start` |
