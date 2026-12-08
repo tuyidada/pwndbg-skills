@@ -29,8 +29,8 @@ break *0x401196            # 非 PIE / 已知运行时绝对地址
 tbreak *0x401196           # 一次性断点
 
 # --- 有 .symtab 但无 DWARF ---
-info functions main        # 先确认符号存在，避免 Function "xxx" not defined (RC=7)
-break main                 # 函数入口（有效）
+info functions main        # 先确认输出里有实际地址/符号行（只返回表头说明无匹配符号）
+break *&main               # 函数入口（无 DWARF 时比 break main 更稳，后者可能报 Function "main" not defined）
 break *((char*)&main + 42) # 函数内偏移必须强转 (char*)&sym；不要写 break *main+42（报 has unknown type）
 
 # --- 共享库未加载前（如 run 前断 system）---
@@ -45,6 +45,7 @@ catch syscall read write   # syscall 断点
 info breakpoints / delete N / disable N
 ```
 
+> **提示**：未运行程序时执行 `breakrva` 会报 `breakrva: The program is not being run.`（RC=7），必须先 `starti` 或 `entry`。
 > **stripped 二进制找 `main`**：`$P cmd 'entry'` → 看传给 `__libc_start_main` 的第一个参数（x86-64 为 `lea rdi, [rip + ...]` 后的 `$rdi`），或在 shell 里 `objdump -d ./chall` 取 RVA 后用 `starti` + `breakrva <rva>`。
 
 **静默日志断点**（用 `$P batch` 原子执行，不进入 `>` 子提示符，极省 token）：

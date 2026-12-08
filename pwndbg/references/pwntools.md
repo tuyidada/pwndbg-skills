@@ -18,14 +18,13 @@ from pwn import *
 
 PWNDBG_DIR = '/abs/path/to/pwndbg'
 context.terminal = [f'{PWNDBG_DIR}/scripts/pwndbg.sh', 'term']
-# 可选双保险（显式保证任何 pwntools 版本都加载 pre.gdb + agent.gdb）：
-# context.gdb_binary = f'{PWNDBG_DIR}/scripts/pwndbg-gdb'
+context.gdb_binary = f'{PWNDBG_DIR}/scripts/pwndbg-gdb'  # 推荐默认加上，零魔法稳定加载 pre.gdb + agent.gdb
 context.binary = elf = ELF('./chall')
 ```
 
-`term` 做的事：
+`term` + `pwndbg-gdb` 做的事：
 1. 若 session 不存在就创建（含 `io` 窗口）；
-2. 自动识别 pwntools 传入的直接命令、`sh -c`、临时 shell wrapper 脚本或 Python `_create_execve_script` wrapper，注入 `DEBUGINFOD_URLS=""`、`PWNDBG_NO_AUTOUPDATE=1`、`-ix assets/pre.gdb` 与 `-x assets/agent.gdb`（在 pwntools 自己的 gdbscript 之前生效）；
+2. `pwndbg-gdb` 直接保证任何 pwntools 版本在启动 gdb 时都会注入 `DEBUGINFOD_URLS=""`、`PWNDBG_NO_AUTOUPDATE=1`、`-ix assets/pre.gdb` 与 `-x assets/agent.gdb`（先于 pwntools 自己的 gdbscript 生效）；即使脚本只配了 `context.terminal`，`term` 也会自动拦截 shell wrapper 和 Python `os.execve`/`ctypes` wrapper 完成注入；
 3. 杀掉旧的 `gdb` 窗口并新建一个（history 从 0 开始，增量读取不受干扰）；
 4. **保持自身存活**并监听该 tmux pane（stdio 已重定向到 `/dev/null`）：当 pwntools 的 `wait_for_debugger(pid, gdb_pid)` 轮询 `gdb_pid` 时不会提前退出误报 `debugger exited!`；当 gdb 窗口退出、脚本退出或收到 `SIGTERM` 时自动干净退出，不残留后台进程。
 
@@ -44,7 +43,7 @@ continue
 p.sendlineafter(b'> ', b'1')
 ```
 - `gdb.attach` 会阻塞到 gdb 真正附加上目标进程（`TracerPid != 0`）为止，之后脚本继续往下跑。
-- PIE 二进制优先用 `breakrva <rva>`；非 PIE 用 `b *0x401234`；有符号无 DWARF 用 `b main` 或 `b *((char*)&main + 42)`（不要写 `b *main+42`）。
+- PIE 二进制优先用 `breakrva <rva>`；非 PIE 用 `b *0x401234`；有符号无 DWARF 用 `b *&main` 或 `b *((char*)&main + 42)`（不要写 `b *main+42`，无 DWARF 时 `b main` 也可能报 `Function "main" not defined`）。
 
 ### b) 从第一条指令开始调试
 ```python

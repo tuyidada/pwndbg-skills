@@ -36,8 +36,11 @@ PRE_PROFILE="${PWNDBG_PRE_PROFILE:-$SKILL_DIR/assets/pre.gdb}"
 PROFILE="${PWNDBG_PROFILE:-$SKILL_DIR/assets/agent.gdb}"
 GDB_BIN="${PWNDBG_GDB:-gdb}"
 
-TIMEOUT="${PWNDBG_TIMEOUT:-10}"     # seconds to wait for the prompt
-MAXLINES="${PWNDBG_MAXLINES:-80}"   # truncate printed output beyond this
+TIMEOUT="${PWNDBG_TIMEOUT:-10}"         # seconds to wait for the prompt
+MAXLINES="${PWNDBG_MAXLINES:-80}"       # truncate printed output beyond this
+LOCK_TIMEOUT="${PWNDBG_LOCK_TIMEOUT:-60}" # seconds to wait for session flock
+GDB_LOCK="$SOCKET_DIR/$SESSION.gdb.lock"
+IO_LOCK="$SOCKET_DIR/$SESSION.io.lock"
 INTERVAL=0.15
 
 # Do NOT match bare '>' — many target binaries print '> ' while waiting on read()!
@@ -50,9 +53,35 @@ CONFIRM_RE='\(y or n\)|\(y or \[n\]\)|\[y/N\]|\[Y/n\]'
 LAST_RAW=""
 LAST_OUT=""
 
-t() { tmux -S "$SOCKET" "$@"; }
+# Always close FD 9 so a newly spawned tmux server daemon never inherits our flock!
+t() { tmux -S "$SOCKET" "$@" 9>&-; }
 
 die() { echo "pwndbg.sh: $*" >&2; exit 1; }
+
+# Serialize concurrent invocations (e.g. multiple agents or parallel tool calls)
+# so mark/output never interleave. Uses flock on Linux with a mkdir fallback.
+acquire_lock() {
+  local lockfile="$1"
+  mkdir -p "$SOCKET_DIR"
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>"$lockfile"
+    if ! flock -w "$LOCK_TIMEOUT" 9; then
+      echo "[pwndbg.sh] lock timeout (${LOCK_TIMEOUT}s) on $lockfile — another pwndbg.sh call is still running." >&2
+      exit 8
+    fi
+  else
+    local lockdir="${lockfile}.d" deadline
+    deadline=$(( $(date +%s) + LOCK_TIMEOUT ))
+    while ! mkdir "$lockdir" 2>/dev/null; do
+      if (( $(date +%s) >= deadline )); then
+        echo "[pwndbg.sh] lock timeout (${LOCK_TIMEOUT}s) on $lockdir — another pwndbg.sh call is still running." >&2
+        exit 8
+      fi
+      sleep 0.1
+    done
+    trap 'rmdir "'"$lockdir"'" 2>/dev/null || true' EXIT
+  fi
+}
 
 have_session() { t has-session -t "$SESSION" 2>/dev/null; }
 have_window()  { have_session && t list-windows -t "$SESSION" -F '#{window_name}' 2>/dev/null | grep -qx "$WIN"; }
@@ -124,7 +153,7 @@ strip_startup_noise() {
         next
       }
     }
-    /^pwndbg: (loaded [0-9]+|created \$)/ { next }
+    /^pwndbg: (loaded [0-9]+|created (\$|[0-9]+ ))/ { next }
     /^This GDB supports auto-downloading debuginfo/ { next }
     /^[[:space:]]*<https?:\/\/debuginfod\./ { next }
     /^https?:\/\/debuginfod\./ { next }
@@ -166,9 +195,9 @@ has_gdb_error() {
     -e 'has unknown (type|return type);' \
     -e '^Invalid cast\.' \
     -e '^A syntax error in expression,' \
-    -e '(^|^0x[0-9a-fA-F]+:[[:blank:]]+)Cannot access memory at address ' \
-    -e '^The program is not being run\.' \
-    -e '^No executable file specified\.' \
+    -e '(^|^(0x[0-9a-fA-F]+|[a-zA-Z0-9_-]+):[[:blank:]]+)Cannot access memory at address ' \
+    -e '(^|^[a-zA-Z0-9_-]+:[[:blank:]]+)The program is not being run\.' \
+    -e '(^|^[a-zA-Z0-9_-]+:[[:blank:]]+)No executable file specified\.' \
     -e '^No registers\.' \
     -e '^No stack\.' \
     -e '^No frame is currently selected\.' \
@@ -183,7 +212,8 @@ has_gdb_error() {
     -e '^Exception occurred:' \
     -e '^Traceback \(most recent call last\):' \
     -e '^usage: [a-zA-Z0-9_-]+' \
-    -e '^[a-zA-Z0-9_-]+: error: ' \
+    -e '^[a-zA-Z0-9_-]+:[[:blank:]]+(error|ERROR): ' \
+    -e '^[a-zA-Z0-9_-]+:[[:blank:]]+(Cannot find |No (such|matching|valid) |Invalid |Unable to )' \
     -e '^[^[:space:]].*: No such file or directory\.?$' \
     -e 'not in executable format:' \
     -e '^Cannot insert breakpoint [0-9]+\.'
@@ -513,36 +543,95 @@ def fallback_patch_gdbscript(text):
 def inject_python_script(text):
     if profile in text:
         return text, True
-    hook = (
-        "\n# [pwndbg.sh] inject pre.gdb + agent.gdb\n"
+
+    # Universal prelude: monkeypatch os.execv* so BOTH inline calls like
+    # `os.execve('/usr/bin/gdb', ['/usr/bin/gdb', ...], env)` AND variable-based
+    # calls automatically receive `-ix pre.gdb -x agent.gdb` and clean env.
+    prelude = (
+        "\n# [pwndbg.sh] intercept os.execv* to inject pre.gdb + agent.gdb\n"
+        "import os as _pwn_os\n"
+        "def _pwn_is_gdb(tok):\n"
+        "    s = tok.decode('utf-8', 'ignore') if isinstance(tok, bytes) else str(tok)\n"
+        "    b = _pwn_os.path.basename(s)\n"
+        "    if b == 'pwndbg-gdb':\n"
+        "        return False\n"
+        "    return b in ('gdb', 'pwndbg') or b.startswith(('gdb-', 'gdb.')) or b.endswith('-gdb')\n"
+        "def _pwn_patch_argv(path, argv):\n"
+        "    argv = list(argv)\n"
+        "    if not argv or not (_pwn_is_gdb(argv[0]) or _pwn_is_gdb(path)):\n"
+        "        return argv\n"
+        f"    _pre, _prof = {pre_profile!r}, {profile!r}\n"
+        "    if any((x.decode('utf-8', 'ignore') if isinstance(x, bytes) else str(x)) == _prof for x in argv):\n"
+        "        return argv\n"
+        "    _ins = ['-ix', _pre, '-x', _prof]\n"
+        "    if isinstance(argv[0], bytes):\n"
+        "        _ins = [x.encode() for x in _ins]\n"
+        "    return [argv[0]] + _ins + argv[1:]\n"
+        "def _pwn_patch_env(env):\n"
+        "    if env is None:\n"
+        "        return None\n"
+        "    env = dict(env)\n"
+        "    _is_b = any(isinstance(k, bytes) for k in env)\n"
+        "    env.pop('DEBUGINFOD_URLS', None)\n"
+        "    env.pop(b'DEBUGINFOD_URLS', None)\n"
+        "    env[b'PWNDBG_NO_AUTOUPDATE' if _is_b else 'PWNDBG_NO_AUTOUPDATE'] = b'1' if _is_b else '1'\n"
+        "    return env\n"
+        "_pwn_orig_execve = _pwn_os.execve\n"
+        "def _pwn_execve(path, argv, env, *a, **kw):\n"
+        "    return _pwn_orig_execve(path, _pwn_patch_argv(path, argv), _pwn_patch_env(env), *a, **kw)\n"
+        "_pwn_os.execve = _pwn_execve\n"
+        "_pwn_orig_execv = _pwn_os.execv\n"
+        "def _pwn_execv(path, argv):\n"
+        "    _pwn_os.environ.pop('DEBUGINFOD_URLS', None)\n"
+        "    _pwn_os.environ['PWNDBG_NO_AUTOUPDATE'] = '1'\n"
+        "    return _pwn_orig_execv(path, _pwn_patch_argv(path, argv))\n"
+        "_pwn_os.execv = _pwn_execv\n"
+        "_pwn_orig_execvp = _pwn_os.execvp\n"
+        "def _pwn_execvp(file, argv):\n"
+        "    _pwn_os.environ.pop('DEBUGINFOD_URLS', None)\n"
+        "    _pwn_os.environ['PWNDBG_NO_AUTOUPDATE'] = '1'\n"
+        "    return _pwn_orig_execvp(file, _pwn_patch_argv(file, argv))\n"
+        "_pwn_os.execvp = _pwn_execvp\n"
+        "_pwn_orig_execvpe = _pwn_os.execvpe\n"
+        "def _pwn_execvpe(file, argv, env):\n"
+        "    return _pwn_orig_execvpe(file, _pwn_patch_argv(file, argv), _pwn_patch_env(env))\n"
+        "_pwn_os.execvpe = _pwn_execvpe\n"
+    )
+
+    # Also keep ctypes hook for pwntools _create_execve_script (libc.execve bypasses os.execve)
+    ctypes_hook = (
+        "\n# [pwndbg.sh] patch ctypes argv/env before libc.execve\n"
         "try:\n"
-        "    import os as _pwn_os\n"
         "    if 'env' in globals() and isinstance(env, dict):\n"
-        "        env.pop(b'DEBUGINFOD_URLS', None)\n"
-        "        env.pop('DEBUGINFOD_URLS', None)\n"
-        "        _is_b = any(isinstance(k, bytes) for k in env)\n"
-        "        env[b'PWNDBG_NO_AUTOUPDATE' if _is_b else 'PWNDBG_NO_AUTOUPDATE'] = b'1' if _is_b else '1'\n"
+        "        env = _pwn_patch_env(env)\n"
         "    if 'argv' in globals() and argv:\n"
-        "        _a0 = argv[0].decode('utf-8', 'ignore') if isinstance(argv[0], bytes) else str(argv[0])\n"
-        "        _b0 = _pwn_os.path.basename(_a0)\n"
-        "        if _b0 != 'pwndbg-gdb' and ('gdb' in _b0 or _b0 == 'pwndbg'):\n"
-        f"            _ins = ['-ix', {pre_profile!r}, '-x', {profile!r}]\n"
-        "            if isinstance(argv[0], bytes):\n"
-        "                _ins = [x.encode() for x in _ins]\n"
-        "            argv = [argv[0]] + _ins + list(argv[1:])\n"
+        "        argv = _pwn_patch_argv(globals().get('exe', argv[0]), argv)\n"
         "except Exception:\n"
         "    pass\n"
     )
+
+    # Insert prelude after shebang, coding comments, blank lines, and `from __future__` imports
+    lines = text.splitlines(True)
+    ins_idx = 0
+    while ins_idx < len(lines):
+        s = lines[ins_idx].strip()
+        if s == "" or s.startswith("#") or s.startswith("from __future__ import "):
+            ins_idx += 1
+        else:
+            break
+    patched = "".join(lines[:ins_idx]) + prelude + "".join(lines[ins_idx:])
+
+    # If the script calls ctypes/libc execve, inject ctypes_hook right before env_list / c_argv / libc.execve
     for pat in (
         r"(?m)^[ \t]*env_list[ \t]*=",
         r"(?m)^[ \t]*c_argv[ \t]*=",
-        r"(?m)^[ \t]*(?:os|libc)\.execv(?:e|p|pe)?[ \t]*\(",
-        r"(?m)^[ \t]*execve[ \t]*\(",
+        r"(?m)^[ \t]*libc\.execv(?:e|p|pe)?[ \t]*\(",
     ):
-        m = re.search(pat, text)
+        m = re.search(pat, patched)
         if m:
-            return text[: m.start()] + hook + text[m.start() :], True
-    return text, fallback_patch_gdbscript(text)
+            patched = patched[: m.start()] + ctypes_hook + patched[m.start() :]
+            break
+    return patched, True
 
 
 def inject_shell_text(text, depth=0):
@@ -788,32 +877,32 @@ usage() { sed -n '2,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; cat <<EOF
 Options for cmd/batch/wait/int/input/wait-gdb:
   -T <sec>    prompt timeout (default $TIMEOUT)
   -n <lines>  max printed lines (default $MAXLINES)
-Env: PWNDBG_SESSION=$SESSION PWNDBG_SOCKET=$SOCKET PWNDBG_PROFILE=$PROFILE
+Env: PWNDBG_SESSION=$SESSION PWNDBG_SOCKET=$SOCKET PWNDBG_PROFILE=$PROFILE PWNDBG_LOCK_TIMEOUT=$LOCK_TIMEOUT
 Exit codes:
   0 prompt back (ok) | 2 still running | 3 pager | 4 confirm | 5 dead/missing
-  6 wrong state (refused) | 7 gdb command or attach error
+  6 wrong state (refused) | 7 gdb command or attach error | 8 lock timeout
 EOF
 }
 
 sub="${1:-help}"; shift || true
 case "$sub" in
-  start)      cmd_start "$@" ;;
-  cmd|c)      cmd_cmd "$@" ;;
-  batch)      cmd_batch "$@" ;;
-  wait)       cmd_wait "$@" ;;
+  start)      acquire_lock "$GDB_LOCK"; cmd_start "$@" ;;
+  cmd|c)      acquire_lock "$GDB_LOCK"; cmd_cmd "$@" ;;
+  batch)      acquire_lock "$GDB_LOCK"; cmd_batch "$@" ;;
+  wait)       acquire_lock "$GDB_LOCK"; cmd_wait "$@" ;;
   int)        cmd_int "$@" ;;
-  input)      cmd_input "$@" ;;
-  keys)       cmd_keys "$@" ;;
+  input)      acquire_lock "$GDB_LOCK"; cmd_input "$@" ;;
+  keys)       acquire_lock "$GDB_LOCK"; cmd_keys "$@" ;;
   status)     state ;;
   tail)       cmd_tail "$@" ;;
   last)       cmd_last "$@" ;;
   term)       cmd_term "$@" ;;
-  io)         cmd_io "$@" ;;
-  io-keys)    have_session || die "no session"; t send-keys -t "$SESSION:io" "$@"; sleep 0.5; cmd_io_tail 20 ;;
+  io)         acquire_lock "$IO_LOCK"; cmd_io "$@" ;;
+  io-keys)    acquire_lock "$IO_LOCK"; have_session || die "no session"; t send-keys -t "$SESSION:io" "$@"; sleep 0.5; cmd_io_tail 20 ;;
   io-tail)    cmd_io_tail "$@" ;;
-  wait-gdb)   cmd_wait_gdb "$@" ;;
+  wait-gdb)   acquire_lock "$GDB_LOCK"; cmd_wait_gdb "$@" ;;
   attach-cmd) echo "tmux -S '$SOCKET' attach -r -t $SESSION" ;;
-  stop)       cmd_stop ;;
+  stop)       acquire_lock "$GDB_LOCK"; cmd_stop ;;
   help|-h|--help) usage ;;
   *) die "unknown subcommand: $sub (try help)" ;;
 esac

@@ -1,0 +1,153 @@
+# pwndbg-skills
+
+面向 AI Agent 的 **pwndbg / GDB 交互式调试技能集**，基于 `tmux` 真实 TTY 运行。
+
+核心思路：把 `pwndbg` 跑在固定命名的 `tmux` session（`agent-pwndbg`）中，AI 通过封装脚本用 `send-keys` 发命令、用 `capture-pane` **只读取本条命令的新增输出**；Skill 文档则指导 AI「优先用哪些命令、如何解读输出、何时等待/喂输入/打断」。相比 MCP 封装，既保留了完整原生 `pwndbg` context 与 `pwntools` 同会话协作能力，又能显著压低 token 消耗。
+
+## 目录结构
+
+```text
+pwndbg-skills/
+├── README.md
+├── tmux/                       # 基础 skill：私密 socket 约定与交互式 CLI 控制
+│   ├── SKILL.md
+│   └── scripts/
+│       ├── find-sessions.sh
+│       └── wait-for-text.sh
+├── tmux-guide/                 # 后台任务规范：agent- 前缀、禁 attach、禁 kill-server
+│   └── SKILL.md
+└── pwndbg/                     # 核心 skill：固定会话 pwndbg 驱动 + 调试策略
+    ├── SKILL.md                # AI 调试主指引（工作流、退出码、命令优先级、打断决策）
+    ├── scripts/
+    │   ├── pwndbg.sh           # 唯一 CLI 入口（增量读取、状态机、flock 锁、pwntools 钩子）
+    │   └── pwndbg-gdb          # pwntools context.gdb_binary 封装（稳定预加载 profile）
+    ├── assets/
+    │   ├── pre.gdb             # -ix 预加载：读符号前关闭 debuginfod / 分页 / 确认
+    │   └── agent.gdb           # -x 加载：精简 context + ctx-quiet/slim/std/full 切换
+    └── references/
+        ├── commands.md         # 按 token 成本排序的 pwndbg 命令速查与输出解读
+        └── pwntools.md         # 与 pwntools（gdb.attach / gdb.debug）共享会话指南
+```
+
+三个 skill 的分工：
+- `tmux`：提供私密 socket 约定（`$CLAUDE_TMUX_SOCKET_DIR/claude.sock`，默认 `/tmp/claude-tmux-sockets/claude.sock`）与通用按键/轮询能力。
+- `tmux-guide`：约束 AI 只操作 `agent-` 前缀 session、永不 attach、永不 `kill-server`。
+- `pwndbg`：在以上约定之上，固定使用 `agent-pwndbg` 会话（`io` + `gdb` 双窗口）完成低 token 交互式调试。
+
+## 核心特性
+
+- **增量输出 + 自动截断**：发命令前记录绝对光标行号（`history_size + cursor_y`），仅返回该命令产生的新输出并自动剥离首行 `pwndbg>...` 回显；超过 80 行截断显示，完整内容写入 `last.out` 供 `rg`/`last` 检索。
+- **启动降噪与四档 context**：`-ix assets/pre.gdb` + `DEBUGINFOD_URLS=""` 消除 debuginfod 警告，过滤 `tip of the day` 等启动样板；`assets/agent.gdb` 默认精简 context 为每段 ≤8 行，并提供 `ctx-quiet` / `ctx-slim` / `ctx-std` / `ctx-full` 一键切换。
+- **状态机与明确退出码**：自动区分 GDB prompt（不误判目标程序的 `> ` 提示符）、程序运行中、分页器、`(y or n)` 确认、窗口死亡与 GDB/pwndbg 报错，不在 prompt 时拒绝误发命令。
+- **多行原子执行（`batch`）**：通过临时文件 + `source` 执行 `commands` / `define` / `python` 块，避免进入 GDB 的 `>` 子提示符。
+- **并发安全（`flock`）**：内置按 session 隔离的 `flock` 锁（含 `mkdir` 兼容回退），防止多 agent 或并行工具调用导致 mark / 输出串台；`int` 与只读查询不阻塞，`io` 窗口使用独立锁避免与 `wait` 死锁。
+- **与 `pwntools` 共享同一会话**：`context.terminal` + `context.gdb_binary` 把 `gdb.attach` / `gdb.debug` 拉进固定 `gdb` 窗口，脚本跑在同 session 的 `io` 窗口；`term` 保持存活以匹配 `wait_for_debugger` 契约，避免 `debugger exited` 竞态。
+
+## 环境要求
+
+- Linux / WSL（或 macOS 远程调试 Linux 目标）
+- `tmux`、`gdb`、`pwndbg`（已在 `~/.gdbinit` 中加载）、`python3`
+- 如需与脚本联调：`pwntools`；使用 `gdb.attach` 附加已有进程需要 `kernel.yama.ptrace_scope=0`（或改用 `gdb.debug`）
+
+首次使用先赋予执行权限：
+
+```bash
+chmod +x pwndbg/scripts/pwndbg.sh pwndbg/scripts/pwndbg-gdb \
+         tmux/scripts/find-sessions.sh tmux/scripts/wait-for-text.sh
+```
+
+## 快速开始
+
+### 1. 独立调试二进制
+
+```bash
+P=./pwndbg/scripts/pwndbg.sh
+
+$P start ./chall              # 创建 agent-pwndbg 并启动 gdb（同时打印人类监视命令）
+$P cmd 'checksec'             # 仅返回纯输出，不含命令回显
+$P cmd 'starti'               # PIE / 无 DWARF / stripped 通用起步
+$P cmd 'breakrva 0x1234'      # PIE 相对偏移下断（非 PIE 用 break *0x401234）
+$P cmd -T 3 'continue'        # 若程序停在 "> " 等 stdin，返回 RC=2
+$P input '1'                  # 向正在运行的被调程序喂 stdin
+$P cmd 'context'              # 查看精简后的寄存器/反汇编/栈/调用栈
+$P int                        # 卡住或刷屏时发送 Ctrl-C 打断
+$P stop                       # 退出 gdb 并清理 agent-pwndbg 会话
+```
+
+人类随时可只读旁观（不干扰 AI）：
+
+```bash
+tmux -S /tmp/claude-tmux-sockets/claude.sock attach -r -t agent-pwndbg
+```
+
+### 2. 多行 GDB 块（静默日志断点等）
+
+```bash
+$P batch <<'EOF'
+break *0x401234
+commands
+  silent
+  printf "rdi=%lx rsi=%lx\n", $rdi, $rsi
+  continue
+end
+EOF
+```
+
+### 3. 与 `pwntools` 共享调试会话
+
+在 `solve.py` 顶部加入（使用绝对路径）：
+
+```python
+from pwn import *
+
+PWNDBG_DIR = '/abs/path/to/pwndbg-skills/pwndbg'
+context.terminal = [f'{PWNDBG_DIR}/scripts/pwndbg.sh', 'term']
+context.gdb_binary = f'{PWNDBG_DIR}/scripts/pwndbg-gdb'
+context.binary = elf = ELF('./chall')
+
+p = process(elf.path)
+gdb.attach(p, gdbscript='breakrva 0x1234\ncontinue')
+p.sendlineafter(b'> ', b'1')
+pause()
+```
+
+驱动流程：
+
+```bash
+$P io 'python3 solve.py'      # 在 agent-pwndbg:io 窗口运行脚本
+$P wait-gdb -T 40             # 等待新建的 gdb 窗口就绪并校验 attach 是否成功
+$P cmd 'context'              # 在 gdb 侧检查现场
+$P cmd 'continue'             # 放行程序
+$P io ''                      # 给脚本里的 pause() 发回车继续
+$P io-tail 20                 # 查看脚本输出
+```
+
+## 退出码速查
+
+| 退出码 | 含义 | 常见下一步 |
+|---|---|---|
+| `0` | 回到 `pwndbg>` 且命令成功 | 读输出，继续 |
+| `2` | 超时仍在运行 | 判断等输入（`input` / 驱动 `io`）、继续等（`wait`）或打断（`int`） |
+| `3` | 触发分页器 `--Type <RET>` | `keys q Enter` |
+| `4` | 出现 `(y or n)` 确认提示 | `keys y Enter` 或 `keys n Enter` |
+| `5` | gdb 窗口已退出或会话不存在 | `tail 30` 看原因，再 `start` |
+| `6` | 当前状态不匹配（拒绝发送） | 查 `status` 处理当前状态 |
+| `7` | GDB/pwndbg 命令报错或 attach 失败 | 根据输出修正命令/地址/ptrace 权限 |
+| `8` | 会话锁等待超时 | 等待并行调用结束或 `int` 打断 |
+
+## 常用环境变量
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `CLAUDE_TMUX_SOCKET_DIR` | `${TMPDIR:-/tmp}/claude-tmux-sockets` | 私密 tmux socket 目录 |
+| `PWNDBG_SOCKET` | `$CLAUDE_TMUX_SOCKET_DIR/claude.sock` | tmux socket 路径 |
+| `PWNDBG_SESSION` | `agent-pwndbg` | 固定调试 session 名（保持 `agent-` 前缀） |
+| `PWNDBG_GDB` | `gdb` | GDB 可执行文件路径（如 `gdb-multiarch`） |
+| `PWNDBG_TIMEOUT` | `10` | 等待 prompt 默认超时秒数 |
+| `PWNDBG_MAXLINES` | `80` | 单次输出最大打印行数（超长存 `last.out`） |
+| `PWNDBG_LOCK_TIMEOUT` | `60` | 并发 `flock` 等待超时秒数 |
+| `PWNDBG_PROMPT_RE` | `^(pwndbg>\|\(gdb\)\|gef➤)[[:space:]]*$` | 自定义 prompt 匹配正则 |
+
+## 接入 AI Agent
+
+将本仓库中的 `tmux/`、`tmux-guide/`、`pwndbg/` 三个目录复制或软链接到你的 Agent skills 目录（例如 `~/.claude/skills/`、`~/.gemini/config/skills/` 或项目 `.agents/skills/`），在提示词中要求用 pwndbg / gdb 调试或给 pwntools 挂调试器时即可自动触发。

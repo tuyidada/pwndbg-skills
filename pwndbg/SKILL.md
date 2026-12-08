@@ -56,10 +56,11 @@ $P stop                          # 结束
 | 5 | gdb 窗口已退出或缺失 | `$P tail 30` 看原因，再 `start` |
 | 6 | 拒绝发送（当前状态不匹配） | 先查 `$P status` 处理当前状态，**不要**强行 send-keys |
 | 7 | GDB 命令报错或 attach 失败 | 读报错信息修正命令/地址（勿当成成功继续往下走） |
+| 8 | 会话锁超时（`PWNDBG_LOCK_TIMEOUT`） | 另有调用占用 gdb 会话，等其结束或用 `$P int` 打断 |
 
 ### 规则
 
-1. **一次一条命令**，不要用 `;` 或换行拼多条；等返回码再决定下一步。
+1. **一次一条命令、串行调用**，不要用 `;` 或换行拼多条；脚本内置 `flock` 会话锁防止并行调用导致 mark/输出串台（默认等 60s，超时返回 RC=8；`int`/`status`/`tail`/`last`/`term` 不被 gdb 锁阻塞，`io` 用独立锁不会与 `wait` 死锁）。
 2. 需要多行 GDB 块（`commands ... end`、`define ... end`、`python ... end`）时用 `$P batch <<'EOF' ... EOF`（通过 `source` 原子执行），**不要**手动进入交互式 `>` 子提示符。
 3. 只用 `cmd`/`batch` 发 gdb 命令；`input` 只用于被调程序正在等 stdin 时；`keys` 只用于控制键/应答。
 4. 别 attach、别 `kill-server`、别动非 `agent-` 前缀的 session（继承 tmux-guide 约定）。
@@ -73,7 +74,7 @@ $P stop                          # 结束
 | 目的 | 首选 | 避免 |
 |---|---|---|
 | 二进制概况 | `checksec`、`info functions <regex>`、`got` | 不带过滤的 `info functions`（几千行） |
-| 断点（无 DWARF/stripped 稳妥写法） | PIE：`starti` → `breakrva 0x1234`；非 PIE：`break *0x401234`；有符号无 DWARF：`break main` 或 `break *((char*)&main + 42)` | 直接 `break *main+42`（无 DWARF 报 `has unknown type`）；未确认符号是否存在就 `break <name>` |
+| 断点（无 DWARF/stripped 稳妥写法） | PIE：`starti` → `breakrva 0x1234`；非 PIE：`break *0x401234`；有符号无 DWARF：`break *&main` 或 `break *((char*)&main + 42)` | 直接 `break *main+42`（无 DWARF 报 `has unknown type`）；无 DWARF 直接 `break main`（可能报 `Function "main" not defined`）；未确认符号存在就 `break <name>` |
 | 内存布局 | `vmmap`、`vmmap <addr>`、`xinfo <addr>` | `info proc mappings`（无权限/对齐差） |
 | 当前状态 | `context`（或 `ctx-slim` 后 `context`） | 连续多次 `info registers` |
 | 看内存 | `telescope <addr> 12`、`hexdump <addr> 64`、`x/8gx` | `x/1000gx`、无长度的 hexdump |
@@ -131,19 +132,21 @@ cmd 返回 2 (STILL RUNNING)
 
 ```python
 from pwn import *
-context.terminal = ['/abs/path/to/pwndbg/scripts/pwndbg.sh', 'term']   # gdb 自动进入 agent-pwndbg:gdb
+PWNDBG_DIR = '/abs/path/to/pwndbg'
+context.terminal = [f'{PWNDBG_DIR}/scripts/pwndbg.sh', 'term']   # gdb 自动进入 agent-pwndbg:gdb
+context.gdb_binary = f'{PWNDBG_DIR}/scripts/pwndbg-gdb'          # 推荐默认配上，确保稳定注入 pre.gdb + agent.gdb
 p = process('./chall')
-gdb.attach(p, gdbscript='breakrva 0x1234\ncontinue')                   # PIE 用 breakrva，非 PIE 用 b *0x401234
+gdb.attach(p, gdbscript='breakrva 0x1234\ncontinue')             # PIE 用 breakrva，非 PIE 用 b *0x401234
 ```
 
-- `term` 会自动识别 pwntools 的直接命令、shell wrapper 或 Python execve wrapper，注入 `-ix pre.gdb -x agent.gdb` 和 `DEBUGINFOD_URLS=""`，并保持自身存活直到 gdb 窗口或脚本退出（避免 `wait_for_debugger` 误报 `debugger exited`）。
-- 也可额外配置 `context.gdb_binary = '/abs/path/to/pwndbg/scripts/pwndbg-gdb'` 作为显式双保险。
+- 即使只配 `context.terminal`，`term` 也会自动拦截 pwntools 的 shell wrapper 与 Python `os.execve`/`ctypes` wrapper 并注入 `-ix pre.gdb -x agent.gdb`；同时配 `context.gdb_binary` 可彻底免去重写逻辑依赖，推荐默认两行一起写。
+- `term` 会保持自身存活直到 gdb 窗口或脚本退出，避免 `wait_for_debugger` 误报 `debugger exited`。
 - 脚本跑在同一 session 的 `io` 窗口：`$P io 'python3 solve.py'` → `$P wait-gdb -T 40`（`wait-gdb` 会等待**新建**的 gdb 窗口并检测 `ptrace` / attach 失败，失败时返回 RC=7）；脚本里用 `pause()` 做同步点，AI 在 gdb 侧看完再 `$P io ''`（回车）放行。
 - 交互式 python 必须带 `PYTHON_BASIC_REPL=1`（继承 tmux skill 规则）。
 
 ## 6. 常见坑
 
-- **无 DWARF / stripped 断点**：`break *main+42` 会报 `'main' has unknown type; cast it to its declared type`（RC=7）。PIE 用 `starti` + `breakrva <rva>`，非 PIE 用 `break *0x...`，有符号表无 DWARF 用 `break *((char*)&main + 42)`；下符号断点前先 `info functions <regex>` 确认存在。
+- **无 DWARF / stripped 断点**：无 DWARF 时 `break main` 也可能报 `Function "main" not defined.`，`break *main+42` 会报 `'main' has unknown type`（均为 RC=7）。PIE 一律优先 `starti` + `breakrva <rva>`，非 PIE 用 `break *0x...`，有符号表无 DWARF 用 `break *&main` 或 `break *((char*)&main + 42)`；若 `info functions <regex>` 只返回表头无函数行，说明没有匹配符号，改用 `entry` 或 `objdump -d` 取 RVA。
 - `start` 时 session 已存在会**复用**（不会重启）；需要干净环境先 `stop`。
 - 首次加载 pwndbg 较慢，`start` 默认等 30s；超时就 `$P wait -T 30`。
 - 程序 fork：先 `cmd 'set follow-fork-mode child'` / `'set detach-on-fork off'` 再运行。
