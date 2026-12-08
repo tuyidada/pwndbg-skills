@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# pwndbg-gdb — optional gdb wrapper for pwntools `context.gdb_binary`.
+# Always disables debuginfod/autoupdate and loads pre.gdb + agent.gdb before any caller -x script.
+set -uo pipefail
+
+SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PRE_PROFILE="${PWNDBG_PRE_PROFILE:-$SKILL_DIR/assets/pre.gdb}"
+PROFILE="${PWNDBG_PROFILE:-$SKILL_DIR/assets/agent.gdb}"
+GDB_BIN="${PWNDBG_GDB:-gdb}"
+
+exec env DEBUGINFOD_URLS= PWNDBG_NO_AUTOUPDATE=1 "$GDB_BIN" \
+  -ix "$PRE_PROFILE" -x "$PROFILE" "$@"

@@ -6,28 +6,30 @@ AI 用同一套 `pwndbg.sh` 命令操作，人类用一条 attach 命令就能�
 ```
 agent-pwndbg
 ├─ io  : python3 solve.py   ← $P io / io-keys / io-tail
-└─ gdb : pwndbg             ← $P cmd / wait / int（由 pwntools 通过 context.terminal 拉起）
+└─ gdb : pwndbg             ← $P cmd / batch / wait / int（由 pwntools 通过 context.terminal 拉起）
 ```
 
-## 1. 接入方式：context.terminal 钩子
+## 1. 接入方式：`context.terminal` 钩子
 
-pwntools 拉起调试器时执行 `context.terminal + [调试器命令行]`。把 terminal 指向 `pwndbg.sh term`：
+pwntools 拉起调试器时执行 `context.terminal + [调试器命令行或临时 wrapper 脚本]`。把 terminal 指向 `pwndbg.sh term`：
 
 ```python
 from pwn import *
-import os
 
-PWNDBG_SH = '/abs/path/to/pwndbg/scripts/pwndbg.sh'
-context.terminal = [PWNDBG_SH, 'term']
+PWNDBG_DIR = '/abs/path/to/pwndbg'
+context.terminal = [f'{PWNDBG_DIR}/scripts/pwndbg.sh', 'term']
+# 可选双保险（显式保证任何 pwntools 版本都加载 pre.gdb + agent.gdb）：
+# context.gdb_binary = f'{PWNDBG_DIR}/scripts/pwndbg-gdb'
 context.binary = elf = ELF('./chall')
 ```
 
 `term` 做的事：
 1. 若 session 不存在就创建（含 `io` 窗口）；
-2. 杀掉旧的 `gdb` 窗口，用 pwntools 给的命令新建一个（history 从 0 开始，增量读取不受干扰）；
-3. 在 gdb 命令后插入 `-x assets/agent.gdb`，保证在 pwntools 自己的 gdbscript 之前生效（关分页、关确认、精简 context）。
+2. 自动识别 pwntools 传入的直接命令、`sh -c`、临时 shell wrapper 脚本或 Python `_create_execve_script` wrapper，注入 `DEBUGINFOD_URLS=""`、`PWNDBG_NO_AUTOUPDATE=1`、`-ix assets/pre.gdb` 与 `-x assets/agent.gdb`（在 pwntools 自己的 gdbscript 之前生效）；
+3. 杀掉旧的 `gdb` 窗口并新建一个（history 从 0 开始，增量读取不受干扰）；
+4. **保持自身存活**并监听该 tmux pane（stdio 已重定向到 `/dev/null`）：当 pwntools 的 `wait_for_debugger(pid, gdb_pid)` 轮询 `gdb_pid` 时不会提前退出误报 `debugger exited!`；当 gdb 窗口退出、脚本退出或收到 `SIGTERM` 时自动干净退出，不残留后台进程。
 
-> 建议用绝对路径；`term` 使用与 AI 相同的 socket（`$CLAUDE_TMUX_SOCKET_DIR/claude.sock`），
+> 必须使用绝对路径；`term` 使用与 AI 相同的 socket（`$CLAUDE_TMUX_SOCKET_DIR/claude.sock`），
 > 若脚本运行环境里改了这个变量，需与 AI 侧保持一致。
 
 ## 2. 三种挂载姿势
@@ -36,18 +38,19 @@ context.binary = elf = ELF('./chall')
 ```python
 p = process(elf.path)
 gdb.attach(p, gdbscript='''
-b *main+42
+breakrva 0x1234
 continue
 ''')
 p.sendlineafter(b'> ', b'1')
 ```
-`gdb.attach` 会阻塞到调试器真正附加上为止，之后脚本继续往下跑。
+- `gdb.attach` 会阻塞到 gdb 真正附加上目标进程（`TracerPid != 0`）为止，之后脚本继续往下跑。
+- PIE 二进制优先用 `breakrva <rva>`；非 PIE 用 `b *0x401234`；有符号无 DWARF 用 `b main` 或 `b *((char*)&main + 42)`（不要写 `b *main+42`）。
 
 ### b) 从第一条指令开始调试
 ```python
-p = gdb.debug(elf.path, gdbscript='b main\ncontinue')
+p = gdb.debug(elf.path, gdbscript='breakrva 0x1234\ncontinue')
 ```
-pwntools 用 gdbserver 启动程序，IO 仍走 `p`。适合需要在 libc 初始化前下断的场景。
+pwntools 用 gdbserver 启动程序并停在入口（PIE 基址已映射），IO 仍走 `p`。适合 `ptrace_scope=1` 无法 `attach` 或需要在初始化前下断的场景。
 
 ### c) 用开关控制是否调试
 ```python
@@ -68,8 +71,10 @@ $P cmd 'continue'                 # 4. 放行；若返回 2，说明程序在等
 $P io-tail 20                     # 5. 看脚本侧进度 / 报错
 ```
 
-> 为什么用 `wait-gdb` 而不是 `wait`：上一轮的 gdb 窗口可能还停在旧 prompt 上，`wait` 会立刻返回旧输出；
-> `wait-gdb` 记住 `io` 发送前的 gdb pane id，只认新建的窗口。
+> **为什么用 `wait-gdb` 而不是 `wait`**：
+> - 上一轮的 gdb 窗口可能还停在旧 prompt 上，`wait` 会立刻返回旧输出；`wait-gdb` 记住 `io` 发送前的 gdb pane id，只认新建的窗口。
+> - `wait-gdb` 会自动检测 `ptrace: Operation not permitted` / `ptrace: No such process` / `Could not attach` / `gdbscript` 报错，**失败时返回 RC=7**（不再静默返回 0）。
+> - 如果 `gdbscript` 末尾写了 `continue` 且目标停在 `read()` 等待脚本输入，`wait-gdb` 超时返回 RC=2 是正常现象，此时看 `$P io-tail 20` 驱动脚本即可。
 
 同步点：在脚本中关键位置放 `pause()`（pwntools 内置，等待回车）。流程：
 脚本停在 `pause()` → AI 在 gdb 侧 `cmd` 观察/改内存 → `$P cmd 'continue'`（返回 2 正常）→ `$P io ''` 发回车放行脚本 → `$P wait` 等下一个断点。
@@ -92,8 +97,9 @@ $P io 'print(p.recvline())'
 
 | 现象 | 原因 / 处理 |
 |---|---|
-| `gdb.attach` 一直等、gdb 窗口报 `ptrace: Operation not permitted` | `ptrace_scope` 限制；告诉用户执行 `echo 0 \| sudo tee /proc/sys/kernel/yama/ptrace_scope` 或改用 `gdb.debug` |
-| `$P status` 返回 `none` | `term` 没被调用：检查 `context.terminal` 路径是否可执行、是否绝对路径 |
-| gdb 窗口里没有 `[agent.gdb] profile loaded` | pwntools 传入的是脚本路径而不是 gdb 命令行，无法注入；手动 `$P cmd 'source /abs/path/agent.gdb'` |
+| `wait-gdb` 返回 RC=7，报 `ptrace: Operation not permitted` | `ptrace_scope` 限制；告诉用户执行 `echo 0 \| sudo tee /proc/sys/kernel/yama/ptrace_scope` 或改用 `gdb.debug` |
+| `wait-gdb` 返回 RC=7，报 `ptrace: No such process` | 目标进程在 attach 完成前就已退出；在 `gdb.attach` 之后加 `pause()` 或先检查程序是否立刻崩溃/退出 |
+| `wait-gdb` 返回 RC=5（no new gdb window） | `term` 没被调用：`$P io-tail 30` 看脚本报错，检查 `context.terminal` 是否绝对路径且已 `chmod +x` |
+| `wait-gdb` 提示 `warning: agent.gdb was not auto-loaded` | 极少数自定义包装未被识别；在脚本中加 `context.gdb_binary = '/abs/path/to/pwndbg/scripts/pwndbg-gdb'`，或手动 `$P cmd 'source /abs/path/agent.gdb'` |
 | 每次运行旧 gdb 被杀 | 设计如此：固定窗口只保留一个调试会话，保证增量读取正确 |
 | 脚本退出后 gdb 窗口显示 `Pane is dead` | 被调进程结束、gdb 随之退出；再次运行脚本即可重建 |

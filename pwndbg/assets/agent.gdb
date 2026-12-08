@@ -6,13 +6,15 @@
 python
 import gdb
 
+_already = getattr(gdb, "_agent_gdb_loaded", False)
 _AGENT_SETTINGS = [
     # --- never block on interactive prompts ---
     "set pagination off",
     "set height 0",
     "set width 0",
     "set confirm off",
-    "set debuginfod enabled off",      # avoids 'Enable debuginfod? (y or n)'
+    "set debuginfod enabled off",
+    "set breakpoint pending off",      # fail loudly on typos / missing symbols in stripped binaries
     "set verbose off",
     # --- readable, compact output ---
     "set disassembly-flavor intel",
@@ -36,7 +38,12 @@ for _c in _AGENT_SETTINGS:
     try:
         gdb.execute(_c, to_string=True)
     except gdb.error as _e:
-        print("[agent.gdb] skipped: %s (%s)" % (_c, _e))
+        if not _already:
+            print("[agent.gdb] skipped: %s (%s)" % (_c, _e))
+
+gdb._agent_gdb_loaded = True
+if not _already:
+    print("[agent.gdb] profile loaded (ctx-quiet / ctx-slim / ctx-std / ctx-full)")
 end
 
 # ---- context profiles: switch verbosity in one command ----
@@ -61,5 +68,3 @@ define ctx-full
   set context-disasm-lines 12
   set context-stack-lines 16
 end
-
-echo [agent.gdb] profile loaded (ctx-quiet / ctx-slim / ctx-std / ctx-full)\n

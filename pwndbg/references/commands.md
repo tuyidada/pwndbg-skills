@@ -1,14 +1,15 @@
 # pwndbg 命令速查（面向 AI：便宜 → 昂贵，附输出解读）
 
-所有命令通过 `$P cmd '<命令>'` 发送。估算行数指在 agent.gdb 精简配置下的大致输出量。
+所有单行命令通过 `$P cmd '<命令>'` 发送（自动剥离首行 `pwndbg>...` 回显，报错返回 RC=7）；多行块通过 `$P batch` 发送。估算行数指在 `agent.gdb` 精简配置下的大致输出量。
 
 ## 1. 启动与运行控制
 
 | 命令 | 说明 | 输出量 |
 |---|---|---|
 | `file ./bin` / `set args a b` | 载入二进制 / 设置参数 | 1-2 行 |
-| `starti` | 停在第一条指令（动态链接器入口），适合在 libc 加载前下断 | context |
-| `start` / `entry` | 停在 main / 停在 ELF 入口 | context |
+| `starti` | 停在第一条指令（动态链接器入口），PIE 映射已就绪，最适合随后 `breakrva` | context |
+| `entry` | 停在 ELF 入口（`_start`），无 `main` 符号时可用 | context |
+| `start` | 停在 `main`（仅当存在 `main` 符号时有效） | context |
 | `run < input.txt` | 从文件喂 stdin，避免交互 | 视程序 |
 | `continue` / `c` | 继续 | context |
 | `ni` / `si` | 单步（跨/进 call） | context |
@@ -18,28 +19,44 @@
 | `finish` | 跑完当前函数，打印返回值 | context + 1 行 |
 | `kill` / `run` | 重启被调程序（confirm 已关闭） | |
 
-## 2. 断点
+## 2. 断点（重点避开无 DWARF / stripped 坑）
 
 ```
-break *0x401196            # 地址断点（无符号时最可靠）
-break *main+42             # 符号+偏移
-breakrva 0x1196            # PIE：相对基址偏移下断（程序运行后）
-tbreak *addr               # 一次性
-break *addr if $rax == 0   # 条件断点
+# --- 最稳妥（无 DWARF / stripped 均可用）---
+starti                     # PIE 先跑这一步加载基址
+breakrva 0x1196            # PIE：相对基址偏移下断（推荐！别名 brva）
+break *0x401196            # 非 PIE / 已知运行时绝对地址
+tbreak *0x401196           # 一次性断点
+
+# --- 有 .symtab 但无 DWARF ---
+info functions main        # 先确认符号存在，避免 Function "xxx" not defined (RC=7)
+break main                 # 函数入口（有效）
+break *((char*)&main + 42) # 函数内偏移必须强转 (char*)&sym；不要写 break *main+42（报 has unknown type）
+
+# --- 共享库未加载前（如 run 前断 system）---
+set breakpoint pending on  # agent.gdb 默认 pending off 以防拼写错误静默失效
+break system               # 或更推荐：先 starti / 断在程序里后再 break system
+
+# --- 条件 / 观察点 / syscall ---
+break *0x401234 if $rax == 0
 watch *(long*)0x4040a0     # 写观察点（硬件）
 rwatch / awatch            # 读 / 读写观察点
 catch syscall read write   # syscall 断点
 info breakpoints / delete N / disable N
 ```
 
-**静默日志断点**（代替反复 continue + 读 context，极省 token）：
-```
-$P cmd 'break *0x401234'
-$P cmd 'commands'              # 进入 > 子提示符（脚本把 ">" 视为 prompt）
-$P cmd 'silent'
-$P cmd 'printf "rdi=%lx rsi=%lx\n", $rdi, $rsi'
-$P cmd 'continue'
-$P cmd 'end'
+> **stripped 二进制找 `main`**：`$P cmd 'entry'` → 看传给 `__libc_start_main` 的第一个参数（x86-64 为 `lea rdi, [rip + ...]` 后的 `$rdi`），或在 shell 里 `objdump -d ./chall` 取 RVA 后用 `starti` + `breakrva <rva>`。
+
+**静默日志断点**（用 `$P batch` 原子执行，不进入 `>` 子提示符，极省 token）：
+```bash
+$P batch <<'EOF'
+break *0x401234
+commands
+  silent
+  printf "rdi=%lx rsi=%lx\n", $rdi, $rsi
+  continue
+end
+EOF
 ```
 
 ## 3. 状态查看
@@ -109,5 +126,5 @@ tcache 的 next 指针在 glibc ≥ 2.32 被 safe-linking 混淆，pwndbg 会显
 - `errno` 查看最近 errno；`argv` / `envp` 查看参数与环境。
 - `handle SIGALRM ignore nostop noprint` 防止 alarm 杀进程。
 - `set follow-fork-mode child` / `set detach-on-fork off` 跟随子进程。
-- `pipe`：pwndbg 不支持 shell 管道，用 `pipe <cmd> | grep x`（gdb ≥ 12 内建 `pipe` 命令）过滤输出，例如 `pipe info functions | grep -i read`。
+- `pipe`：gdb ≥ 12 内建 `pipe <cmd> | grep x` 过滤输出，例如 `pipe info functions | grep -i read`。
 - `shell <cmd>`：在 gdb 中执行 shell，但优先在 AI 自己的终端执行。

@@ -20,23 +20,24 @@ session    : agent-pwndbg
 ```
 
 为什么不用裸 `capture-pane -S -200`：每次都会重复读入旧的 context，token 成倍浪费。
-`pwndbg.sh cmd` 记录发送前的绝对行号（history_size + cursor_y），等新 prompt 出现后只截取中间那段，
-超过 80 行自动截断并把全文存到 `last.out`，需要时用 `rg`/`sed` 精确查，而不是重跑命令。
+`pwndbg.sh cmd` 记录发送前的绝对行号（history_size + cursor_y），等新 `pwndbg>` 出现后只截取增量输出、自动剥离首行 `pwndbg>...` 命令回显，超过 80 行自动截断并把全文存到 `last.out`（需要时用 `rg`/`last` 精确查，不要重跑）。
 
 ## 0. 前置条件
 
 - Linux / WSL / macOS（gdb 需 Linux 目标），已装 `tmux`、`gdb`、pwndbg（`~/.gdbinit` 里 source 了 pwndbg）。
 - 附加到已有进程需要 `kernel.yama.ptrace_scope=0` 或 root；报 `ptrace: Operation not permitted` 时告诉用户，不要自行改系统设置。
-- 下文 `P` 指 `<本 skill 目录>/scripts/pwndbg.sh`，先 `chmod +x` 一次。
+- 下文 `P` 指 `<本 skill 目录>/scripts/pwndbg.sh`，先 `chmod +x` 一次（如需 `scripts/pwndbg-gdb` 也一并 `chmod +x`）。
 
 ## 1. 核心循环
 
 ```bash
 P=./pwndbg/scripts/pwndbg.sh
-$P start ./chall                 # 建 session + 启动 gdb（自动加载 assets/agent.gdb）
-$P cmd 'checksec'                # 一次一条 gdb 命令，只返回这条命令的输出
-$P cmd 'break *main+42'
-$P cmd -T 3 'run'                # 可能等输入的命令给短超时
+$P start ./chall                 # 建 session + 启动 gdb（自动加载 pre.gdb + agent.gdb，静默 debuginfod）
+$P cmd 'checksec'                # 一次一条 gdb 命令，仅返回纯输出（不含命令回显）
+$P cmd 'starti'                  # PIE / 无 DWARF / stripped 通用：先停在入口加载基址
+$P cmd 'breakrva 0x1234'         # PIE 相对偏移下断（非 PIE 用 break *0x401234）
+$P cmd -T 3 'continue'           # 可能等输入的命令给短超时
+$P input '1'                     # 程序停在 read() / "> " 等 stdin 时喂输入
 $P status                        # prompt | running | pager | confirm | dead | none
 $P stop                          # 结束
 ```
@@ -48,20 +49,22 @@ $P stop                          # 结束
 
 | 码 | 含义 | 你该做什么 |
 |---|---|---|
-| 0 | 回到 `pwndbg>` | 读输出，继续 |
+| 0 | 回到 `pwndbg>` 且命令正常 | 读输出，继续 |
 | 2 | 超时仍在运行 | 见 §4「什么时候打断」 |
 | 3 | 分页器 `--Type <RET>` | `$P keys q Enter`，然后 `cmd 'set pagination off'` |
 | 4 | `(y or n)` 确认 | `$P keys y Enter` / `keys n Enter` |
-| 5 | gdb 窗口已退出 | `$P tail 30` 看原因，再 `start` |
-| 6 | 拒绝发送（不在 prompt） | 先处理当前状态，**不要**强行 send-keys |
+| 5 | gdb 窗口已退出或缺失 | `$P tail 30` 看原因，再 `start` |
+| 6 | 拒绝发送（当前状态不匹配） | 先查 `$P status` 处理当前状态，**不要**强行 send-keys |
+| 7 | GDB 命令报错或 attach 失败 | 读报错信息修正命令/地址（勿当成成功继续往下走） |
 
 ### 规则
 
 1. **一次一条命令**，不要用 `;` 或换行拼多条；等返回码再决定下一步。
-2. 只用 `cmd` 发 gdb 命令；`input` 只用于被调程序正在等 stdin 时；`keys` 只用于控制键/应答。
-3. 别 attach、别 `kill-server`、别动非 `agent-` 前缀的 session（继承 tmux-guide 约定）。
-4. 输出被截断时：`rg -n 'pattern' /tmp/claude-tmux-sockets/agent-pwndbg.state/last.out` 或 `$P last 120,180p`，**不要**加大窗口重跑。
-5. 每次停下 pwndbg 都会自动打印 context；agent.gdb 已精简为 `regs disasm code stack backtrace`、每段≤8行。
+2. 需要多行 GDB 块（`commands ... end`、`define ... end`、`python ... end`）时用 `$P batch <<'EOF' ... EOF`（通过 `source` 原子执行），**不要**手动进入交互式 `>` 子提示符。
+3. 只用 `cmd`/`batch` 发 gdb 命令；`input` 只用于被调程序正在等 stdin 时；`keys` 只用于控制键/应答。
+4. 别 attach、别 `kill-server`、别动非 `agent-` 前缀的 session（继承 tmux-guide 约定）。
+5. 输出被截断时：`rg -n 'pattern' /tmp/claude-tmux-sockets/agent-pwndbg.state/last.out` 或 `$P last 120,180p`，**不要**加大窗口重跑。
+6. `start` 启动时会自动通过 `-ix assets/pre.gdb` + `DEBUGINFOD_URLS=""` 关闭 debuginfod 警告，并加载 `assets/agent.gdb`（精简 context 为 `regs disasm code stack backtrace`、每段≤8行）；`start` 仅打印有效启动信息，完整原始日志在 `last.out`。
 
 ## 2. 命令优先级（先用便宜的、信息密度高的）
 
@@ -70,13 +73,14 @@ $P stop                          # 结束
 | 目的 | 首选 | 避免 |
 |---|---|---|
 | 二进制概况 | `checksec`、`info functions <regex>`、`got` | 不带过滤的 `info functions`（几千行） |
-| 内存布局 | `vmmap`、`vmmap <addr>`、`xinfo <addr>` | `info proc mappings`（无权限/着色） |
+| 断点（无 DWARF/stripped 稳妥写法） | PIE：`starti` → `breakrva 0x1234`；非 PIE：`break *0x401234`；有符号无 DWARF：`break main` 或 `break *((char*)&main + 42)` | 直接 `break *main+42`（无 DWARF 报 `has unknown type`）；未确认符号是否存在就 `break <name>` |
+| 内存布局 | `vmmap`、`vmmap <addr>`、`xinfo <addr>` | `info proc mappings`（无权限/对齐差） |
 | 当前状态 | `context`（或 `ctx-slim` 后 `context`） | 连续多次 `info registers` |
 | 看内存 | `telescope <addr> 12`、`hexdump <addr> 64`、`x/8gx` | `x/1000gx`、无长度的 hexdump |
 | 指针归属 | `xinfo`、`telescope`（自动解引用链） | 手算偏移 |
 | 反汇编 | `nearpc 12`、`disass <func>` 前先确认函数不大 | 对 libc 大函数 `disass` |
-| 控制流 | `break *addr` / `b func`、`nextcall`、`nextret`、`stepuntilasm <mnem>`、`finish` | 用 `si` 循环几百次 |
-| 堆 | `heap`（先看 chunk 数量）、`bins`、`vis_heap_chunks <n>`、`malloc_chunk <addr>`、`try_free <addr>` | 大堆上直接 `vis_heap_chunks` 不限数量 |
+| 控制流 | `breakrva` / `break *addr`、`nextcall`、`nextret`、`stepuntilasm <mnem>`、`finish` | 用 `si` 循环几百次 |
+| 堆 | `bins`、`pipe heap \| grep -c Allocated`、`vis_heap_chunks <n>`、`malloc_chunk <addr>`、`try_free <addr>` | 大堆上直接 `vis_heap_chunks` 不限数量 |
 | 搜索 | `search -t string 'xxx'`、`search -8 0x... <mapping>` | 全地址空间无类型搜索 |
 | 偏移 | `cyclic 200` / `cyclic -l <value>`、`distance a b`、`p/x $rsp - <addr>` | 手数字节 |
 | 符号/基址 | `piebase`、`libc`、`p &symbol`、`info symbol <addr>` | 猜基址 |
@@ -84,21 +88,19 @@ $P stop                          # 结束
 **降噪技巧**
 - 单步很多次 / 断点在循环里：先 `cmd ctx-quiet`，结束后 `cmd ctx-std`；需要时手动 `context regs` 或 `context disasm`。
 - 只看一段 context：`context stack` / `context regs`。
-- 条件断点替代反复 continue：`break *0x401234 if $rdi == 0x10`，或 `commands` 里 `silent` + `printf` + `continue`（见 commands.md）。
-- 需要大段数据时用 `pipe`/`dump` 落盘再在 shell 里用 `rg`：`cmd 'dump binary memory /tmp/m.bin $rsp $rsp+0x400'`。
+- 条件断点替代反复 continue：`break *0x401234 if $rdi == 0x10`，或用 `$P batch` 挂 `silent` + `printf` + `continue`（见 commands.md）。
+- 需要大段数据时用 `dump` 落盘再在 shell 里分析：`cmd 'dump binary memory /tmp/m.bin $rsp $rsp+0x400'`。
 
 ## 3. 解读输出（重点看什么）
 
-- **停止原因**在输出最前面：`Breakpoint N, 0x...`、`Program received signal SIGSEGV`、`[Inferior 1 (process X) exited normally/with code NN]`。
-  先读这一行再看 context。
+- **停止原因**在输出最前面：`Breakpoint N, 0x...`、`Program received signal SIGSEGV`、`[Inferior 1 (process X) exited normally/with code NN]`。先读这一行再看 context。
 - **DISASM 段**：`►` 指向**即将执行**的指令；条件跳转后会标 `✔`/`✘`（是否跳转）；`call` 会标出解析后的参数。
 - **REGS 段**：被上一步修改的寄存器会被标记（`*RAX`）；值后面的 `—▸` 是解引用链，末尾是字符串/符号/指令。
 - **STACK 段**：每行 `偏移│地址 —▸ 值`，`◂— ` 后面是最终值；看到 `__libc_start_call_main+NN` 一类就是返回地址。
-- **vmmap 颜色/标记**：capture 后颜色丢失，以权限列 `r-xp / rw-p` 与路径判断：`[heap] [stack] libc.so.6 ld-linux` 及二进制本体。
+- **vmmap 权限/路径**：capture 后颜色丢失，以权限列 `r-xp / rw-p` 与路径判断：`[heap] [stack] libc.so.6 ld-linux` 及二进制本体。
 - **SIGSEGV 定位三步**：`context disasm` 看 `►` 处访存操作数 → `xinfo <那个地址>` 判断是否未映射/权限不符 → `bt` / `context backtrace` 找调用者。
-- **heap 输出**：`Allocated chunk | PREV_INUSE`、`Free chunk (tcachebins)` 等；`bins` 里 `tcachebins` / `fastbins` / `unsortedbin` 链为 `0x..  —▸ 0x..  ◂— 0`；
-  出现 `[corrupted]` 或链指向非 heap 地址时说明元数据被改写，报告给用户。
-- 输出里出现 `Cannot access memory at address` = 地址未映射或已 unmap；`<optimized out>` = 无调试信息，改看寄存器。
+- **heap 输出**：`Allocated chunk | PREV_INUSE`、`Free chunk (tcachebins)` 等；`bins` 里 `tcachebins` / `fastbins` / `unsortedbin` 链为 `0x..  —▸ 0x..  ◂— 0`；出现 `[corrupted]` 或链指向非 heap 地址时说明元数据被改写，报告给用户。
+- 输出里出现 `Cannot access memory at address`（RC=7）= 地址未映射或已 unmap；`<optimized out>` = 无调试信息，改看寄存器。
 
 ## 4. 什么时候该打断 / 等待（返回码 2 时的决策）
 
@@ -112,9 +114,11 @@ cmd 返回 2 (STILL RUNNING)
 └─ 不确定 → $P tail 15 看现场，再决定；不要盲目 int
 ```
 
+> 注：`PROMPT_RE` 仅匹配 `pwndbg>` / `(gdb)` / `gef➤`，不会把目标程序的 `> ` 提示符误判为 GDB prompt，因此目标停在 `> ` 读输入时 `status` 正确返回 `running`，`$P input` 可正常发送。
+
 必须打断（`$P int` 或 `keys q Enter`）的情况：
 - 输出刷屏（巨型 hexdump、无限递归打印、`search` 结果爆炸）。
-- 程序被 `alarm()` 之类计时器即将杀死而你还需要现场：先 `int`，再 `cmd 'handle SIGALRM ignore'` 或在启动时就设置。
+- 程序被 `alarm()` 之类计时器即将杀死而你还需要现场：先 `int`，再 `cmd 'handle SIGALRM ignore nostop noprint'` 或在启动时就设置。
 - 已经等了两轮 `wait` 仍无进展。
 
 不要打断的情况：
@@ -127,18 +131,19 @@ cmd 返回 2 (STILL RUNNING)
 
 ```python
 from pwn import *
-context.terminal = ['/abs/path/to/pwndbg/scripts/pwndbg.sh', 'term']   # 关键：gdb 被拉进 agent-pwndbg:gdb
+context.terminal = ['/abs/path/to/pwndbg/scripts/pwndbg.sh', 'term']   # gdb 自动进入 agent-pwndbg:gdb
 p = process('./chall')
-gdb.attach(p, gdbscript='b *main+42\ncontinue')
+gdb.attach(p, gdbscript='breakrva 0x1234\ncontinue')                   # PIE 用 breakrva，非 PIE 用 b *0x401234
 ```
 
-- `term` 会在固定 session 里重建 `gdb` 窗口并预加载 agent.gdb；AI 用 `$P io 'python3 solve.py'` 跑脚本，再 `$P wait-gdb` 等新 gdb 窗口就绪 → `$P cmd ...`。
-- 程序 IO 归 pwntools，gdb 窗口里只有调试信息——这是最干净的分工。
-- 脚本跑在同一 session 的 `io` 窗口：`$P io 'python3 solve.py'`（`io-tail` 看脚本输出，`io-keys C-c` 中断脚本）；脚本里用 `pause()` 做同步点，AI 在 gdb 侧看完再 `$P io ''`（回车）放行。
+- `term` 会自动识别 pwntools 的直接命令、shell wrapper 或 Python execve wrapper，注入 `-ix pre.gdb -x agent.gdb` 和 `DEBUGINFOD_URLS=""`，并保持自身存活直到 gdb 窗口或脚本退出（避免 `wait_for_debugger` 误报 `debugger exited`）。
+- 也可额外配置 `context.gdb_binary = '/abs/path/to/pwndbg/scripts/pwndbg-gdb'` 作为显式双保险。
+- 脚本跑在同一 session 的 `io` 窗口：`$P io 'python3 solve.py'` → `$P wait-gdb -T 40`（`wait-gdb` 会等待**新建**的 gdb 窗口并检测 `ptrace` / attach 失败，失败时返回 RC=7）；脚本里用 `pause()` 做同步点，AI 在 gdb 侧看完再 `$P io ''`（回车）放行。
 - 交互式 python 必须带 `PYTHON_BASIC_REPL=1`（继承 tmux skill 规则）。
 
 ## 6. 常见坑
 
+- **无 DWARF / stripped 断点**：`break *main+42` 会报 `'main' has unknown type; cast it to its declared type`（RC=7）。PIE 用 `starti` + `breakrva <rva>`，非 PIE 用 `break *0x...`，有符号表无 DWARF 用 `break *((char*)&main + 42)`；下符号断点前先 `info functions <regex>` 确认存在。
 - `start` 时 session 已存在会**复用**（不会重启）；需要干净环境先 `stop`。
 - 首次加载 pwndbg 较慢，`start` 默认等 30s；超时就 `$P wait -T 30`。
 - 程序 fork：先 `cmd 'set follow-fork-mode child'` / `'set detach-on-fork off'` 再运行。
