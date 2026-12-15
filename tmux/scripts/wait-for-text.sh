@@ -5,13 +5,16 @@ usage() {
   cat <<'USAGE'
 Usage: wait-for-text.sh -t target -p pattern [options]
 
-Poll a tmux pane for text and exit 0 when found, 1 on timeout.
+Poll a tmux pane for text and exit 0 when found, 1 on timeout. For panes
+managed by shared-session.sh, also exit 3 if control moves to the human, a
+read-write client attaches, or the control generation changes.
 
 Options:
   -t, --target       tmux target (session:window.pane), required
   -p, --pattern      regex pattern to look for, required
   -S, --socket-path  tmux socket path (passed to tmux -S)
   -L, --socket       tmux socket name (passed to tmux -L)
+                     When omitted, use the TMUX server or the default server.
   -F, --fixed        treat pattern as a fixed string (grep -F)
   -T, --timeout      seconds to wait (integer, default 15)
   -i, --interval     poll interval in seconds (default 0.5)
@@ -60,8 +63,8 @@ if ! [[ "$timeout" =~ ^[0-9]+$ ]]; then
   exit 1
 fi
 
-if ! [[ "$lines" =~ ^[0-9]+$ ]]; then
-  echo "lines must be an integer" >&2
+if ! [[ "$lines" =~ ^[0-9]+$ ]] || (( lines < 1 || lines > 100000 )); then
+  echo "lines must be an integer between 1 and 100000" >&2
   exit 1
 fi
 
@@ -75,6 +78,45 @@ if [[ -n "$socket_name" ]]; then
   tmux_cmd+=(-L "$socket_name")
 elif [[ -n "$socket_path" ]]; then
   tmux_cmd+=(-S "$socket_path")
+else
+  tmux_environment="${TMUX:-}"
+  if [[ -n "$tmux_environment" ]]; then
+    socket_path="${tmux_environment%%,*}"
+    tmux_cmd+=(-S "$socket_path")
+  else
+    socket_name=default
+    tmux_cmd+=(-L "$socket_name")
+  fi
+fi
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+control_helper="$script_dir/shared-session.sh"
+control_enabled=false
+control_generation=""
+control_initialized=false
+
+run_wait_snapshot() {
+  local expected_generation="${1-}"
+  local expect_unmanaged="${2-false}"
+  local helper_args=()
+  if [[ -n "$socket_name" ]]; then
+    helper_args+=(-L "$socket_name")
+  elif [[ -n "$socket_path" ]]; then
+    helper_args+=(-S "$socket_path")
+  fi
+  local state_args=()
+  if [[ -n "$expected_generation" ]]; then
+    state_args=(--expect-generation "$expected_generation")
+  elif [[ "$expect_unmanaged" == true ]]; then
+    state_args=(--expect-unmanaged)
+  fi
+  bash "$control_helper" "${helper_args[@]}" wait-snapshot -t "$target" -n "$lines" \
+    "${state_args[@]}"
+}
+
+if [[ ! -f "$control_helper" ]]; then
+  echo "shared-session helper is missing: $control_helper" >&2
+  exit 3
 fi
 
 # End time in epoch seconds (integer, good enough for polling)
@@ -82,8 +124,37 @@ start_epoch=$(date +%s)
 deadline=$((start_epoch + timeout))
 
 while true; do
-  # -J joins wrapped lines, -S uses negative index to read last N lines
-  pane_text="$("${tmux_cmd[@]}" capture-pane -p -J -t "$target" -S "-${lines}" 2>/dev/null || true)"
+  control_rc=0
+  expect_unmanaged=false
+  if [[ "$control_initialized" == true && "$control_enabled" == false ]]; then
+    expect_unmanaged=true
+  fi
+  pane_text="$(run_wait_snapshot "$control_generation" "$expect_unmanaged" 2>&1)" || control_rc=$?
+  if (( control_rc != 0 )); then
+    echo "Wait aborted by shared-session control: $pane_text" >&2
+    exit 3
+  fi
+  control_state="${pane_text%%$'\n'*}"
+  case "$control_state" in
+    $'\036shared-session-state=unmanaged')
+      control_enabled=false
+      control_generation=""
+      control_initialized=true
+      pane_text="${pane_text#"$control_state"}"
+      pane_text="${pane_text#$'\n'}"
+      ;;
+    $'\036shared-session-state=ready generation='*)
+      control_enabled=true
+      control_initialized=true
+      control_generation="${control_state#*generation=}"
+      pane_text="${pane_text#"$control_state"}"
+      pane_text="${pane_text#$'\n'}"
+      ;;
+    *)
+      echo "Unexpected control state while waiting: $pane_text" >&2
+      exit 3
+      ;;
+  esac
 
   if printf '%s\n' "$pane_text" | grep $grep_flag -- "$pattern" >/dev/null 2>&1; then
     exit 0

@@ -13,6 +13,7 @@ pwndbg-skills/
 │   ├── SKILL.md
 │   └── scripts/
 │       ├── find-sessions.sh
+│       ├── shared-session.sh  # 人机共享 pane：控制权、代次、守卫输入/抓屏、attach 命令
 │       └── wait-for-text.sh
 ├── tmux-guide/                 # 后台任务规范：agent- 前缀、禁 attach、禁 kill-server
 │   └── SKILL.md
@@ -30,7 +31,7 @@ pwndbg-skills/
 ```
 
 三个 skill 的明确定位与边界：
-- `tmux`：**通用交互式 TTY / REPL 控制器**（`python3`、`lldb`、`psql`、`mysql`、`node`、`ssh` 等），工作在私密 socket（`$CLAUDE_TMUX_SOCKET_DIR/claude.sock`，严格使用 `-S "$SOCKET"`），提供 `find-sessions.sh` 与支持 `-S`/`-L` 的 `wait-for-text.sh`。
+- `tmux`：**通用交互式 TTY / REPL 与人机共享终端控制器**（`python3`、`lldb`、`psql`、`mysql`、`node`、`ssh` 等），工作在私密 socket（`$CLAUDE_TMUX_SOCKET_DIR/claude.sock`，常规场景严格使用 `-S "$SOCKET"`），提供 `find-sessions.sh`、`shared-session.sh` 与支持 `-S`/`-L`、控制权感知的 `wait-for-text.sh`。
 - `tmux-guide`：**非交互后台长任务与常驻服务运行器**（>2 分钟编译/测试/训练、dev server、端口转发、120s 超时兜底），使用默认 tmux 服务的 `agent-` 前缀 session + `sleep infinity` 保活保留退出码，严禁 attach 与 `kill-server`。
 - `pwndbg`：**Linux ELF / pwndbg / pwntools 专用动态调试器**，复用 `tmux` 的私密 socket 与 `tmux-guide` 的 `agent-` 安全边界，在固定 session `agent-pwndbg`（`io` + `gdb` 双窗口）上实现增量读取、状态机、错误码、`agent.gdb` 与 `pwntools` 共享会话。
 
@@ -42,19 +43,56 @@ pwndbg-skills/
 - **多行原子执行（`batch`）**：通过临时文件 + `source` 执行 `commands` / `define` / `python` 块，避免进入 GDB 的 `>` 子提示符。
 - **并发安全（`flock`）**：内置按 session 隔离的 `flock` 锁（含 `mkdir` 兼容回退），防止多 agent 或并行工具调用导致 mark / 输出串台；`int` 与只读查询不阻塞，`io` 窗口使用独立锁避免与 `wait` 死锁。
 - **与 `pwntools` 共享同一会话**：`context.terminal` + `context.gdb_binary` 把 `gdb.attach` / `gdb.debug` 拉进固定 `gdb` 窗口，脚本跑在同 session 的 `io` 窗口；`term` 保持存活以匹配 `wait_for_debugger` 契约，避免 `debugger exited` 竞态。
+- **人机共享终端与显式交接**：同一 pane 的控制者、代次、交接备注和输出游标保存在 tmux pane options 中；AI 只能通过守卫入口发送/读取，`owner=human` 或存在读写 attach 客户端时一律拒绝。支持已有 pane 纳管、只读旁观、读写接管、代次校验、敏感历史清理和等待中断。
 
 ## 环境要求
 
 - Linux / WSL（或 macOS 远程调试 Linux 目标）
-- `tmux`、`gdb`、`pwndbg`（已在 `~/.gdbinit` 中加载）、`python3`
+- `tmux`（人机共享终端模式需 3.0a+）、`gdb`、`pwndbg`（已在 `~/.gdbinit` 中加载）、`python3`
+- macOS `-S` socket 路径须短于 104 字节；异常中断遗留的 `.d` 锁目录在确认没有活跃调用后可用 `rmdir` 清理。
 - 如需与脚本联调：`pwntools`；使用 `gdb.attach` 附加已有进程需要 `kernel.yama.ptrace_scope=0`（或改用 `gdb.debug`）
 
 首次使用先赋予执行权限：
 
 ```bash
 chmod +x pwndbg/scripts/pwndbg.sh pwndbg/scripts/pwndbg-gdb \
-         tmux/scripts/find-sessions.sh tmux/scripts/wait-for-text.sh
+         tmux/scripts/find-sessions.sh tmux/scripts/shared-session.sh \
+         tmux/scripts/wait-for-text.sh
 ```
+
+## 人机共享终端（handoff）
+
+目标是一个活着的 TTY 在人类和 AI 之间交接：相同进程、目录、环境变量、SSH/REPL 状态都不重启，只在两个角色之间切换控制权。
+
+```bash
+SOCKET="${CLAUDE_TMUX_SOCKET_DIR:-${TMPDIR:-/tmp}/claude-tmux-sockets}/claude.sock"
+SHARE=./tmux/scripts/shared-session.sh
+
+$SHARE -S "$SOCKET" new shared-repl
+$SHARE -S "$SOCKET" send -t shared-repl:0.0 -- 'python3 -q'
+$SHARE -S "$SOCKET" read -t shared-repl:0.0
+
+# AI 遇到必须人工处理的步骤，交出控制权（generation 1 -> 2）
+$SHARE -S "$SOCKET" to-human -t shared-repl:0.0 \
+  --expect-generation 1 --note 'need human input'
+
+# 人类运行脚本打印的 human_attach_read_write 命令完成操作；
+# 处理敏感输入后清除回显/退出密码提示，再 detach 或重连为只读，然后告诉 AI 继续
+$SHARE -S "$SOCKET" to-ai -t shared-repl:0.0 \
+  --expect-generation 2 --clear-history --note 'human finished'
+$SHARE -S "$SOCKET" snapshot -t shared-repl:0.0 -n 60
+```
+
+安全约定：
+
+- **AI 独占时人类只读旁观**：`attach` 在 `owner=ai` 时默认生成 `attach -r`；人类使用读写 attach 会让 AI 守卫失败关闭（`exit 3`），直到人类断开或重连只读。
+- **人类优先抢占**：人类可在另一个 shell 执行 `to-human`，或直接在对话中要求 AI 执行。`to-human` 后 AI 的 `send` / `keys` / `read` / `snapshot` 全部拒绝；AI 必须停下并等待明确归还，不能自动重试。
+- **归还 AI 前必须有明确人工指令**：`to-ai` 只应在人类表示“已完成”后执行；若同 session 仍挂着读写客户端，脚本拒绝归还，避免人类和 AI 同时敲键盘。
+- **代次防陈旧操作**：每次所有者变化递增 `generation`；AI 交接后携带 `--expect-generation N`，旧回合的指令会失败。`wait-for-text.sh` 自动记录代次，并在控制权变化或读写客户端出现时以 `exit 3` 中断等待。
+- **隐私**：`owner=human` 时 AI 抓屏被拒绝，密码/令牌/验证码不由 AI 读取。人类归还前应让敏感内容离开可视屏幕；`to-ai --clear-history` 会清除 tmux 历史，但不会抹掉当前屏幕，备注也禁止写秘密。
+- **接管 AI 的实时理解**：`to-ai` 后先 `snapshot` 再行动，不假设人类期间状态未变，也不重放交接前的旧命令。
+- **已有 session**：对用户明确授权的现有 pane 使用 `adopt -t <target>`，默认 `owner=human`，不会扫描或批量纳管其他 pane。若用户明确要求 AI 接管且没有读写客户端连接，可用 `adopt --owner ai`；否则先按人类持有纳管，人类操作完成并退出读写 attach 后通过 `to-ai` 交还。若用户明确要求接管其默认 tmux server 上某个 session，才使用 `-L default` 指定该 server；新共享终端优先使用私密 `-S "$SOCKET"`。
+- **安全边界**：这是同一 Unix 账号下的合作式控制租约和防误操作守卫，不是 OS 安全沙箱。能直接访问 tmux socket 的进程可以绕过脚本；人类和 AI 必须能访问同一主机、用户下的同一 socket。共享终端需要明确交接，不保证对“人类绕过协议直接读写输入”的强隔离。
 
 ## 快速开始
 

@@ -9,8 +9,8 @@ description: >
   watchers), whenever a shell command reports `timeout after 120000ms`, or when the user
   asks to run a job in the background — including Chinese prompts like 后台运行、长时间编译/
   测试/训练、启动开发服务器、端口转发、命令超时. Do NOT use for quick commands (<2 min),
-  interactive CLIs/REPLs requiring keystrokes or prompt polling (use `tmux`), or Linux ELF /
-  pwndbg debugging (use `pwndbg`).
+  interactive CLIs/REPLs requiring keystrokes or prompt polling, shared human-AI terminal
+  handoff (use `tmux`), or Linux ELF / pwndbg debugging (use `pwndbg`).
 compatibility: Requires Linux or macOS with tmux and bash.
 license: MIT
 ---
@@ -27,6 +27,7 @@ without ever touching the user's own sessions.
 |---|---|
 | Finite job >2 min (build, install, test suite, training) or daemon (dev server, tunnel) | **This skill (`tmux-guide`)** |
 | Interactive CLI/REPL needing keystrokes & prompt polling (`python3`, `psql`, `lldb`) | **`tmux`** |
+| Shared human-AI TTY / handoff / takeover of a live terminal session | **`tmux`** |
 | Linux ELF / `pwndbg` / `pwntools` debugging | **`pwndbg`** |
 
 ## 1. Start a Background Session
