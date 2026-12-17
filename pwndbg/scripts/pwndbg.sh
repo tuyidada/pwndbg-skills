@@ -358,6 +358,10 @@ spawn_gdb_window() {
   echo -1 > "$STATE_DIR/mark"
 }
 
+cmd_attach_cmd() {
+  printf 'tmux -S %q attach -r -t %q\n' "$SOCKET" "$SESSION"
+}
+
 cmd_start() {
   command -v tmux >/dev/null || die "tmux not found"
   local fresh=0
@@ -388,7 +392,7 @@ cmd_start() {
   wait_prompt; local rc=$?
   report "$rc" startup
   rc=$?
-  echo "[pwndbg.sh] human monitor: tmux -S '$SOCKET' attach -t $SESSION   (read-only: add -r)"
+  echo "[pwndbg.sh] human monitor: $(cmd_attach_cmd)"
   return "$rc"
 }
 
@@ -1028,7 +1032,7 @@ case "$sub" in
   io-keys)    acquire_lock "$IO_LOCK"; have_session || die "no session"; t send-keys -t "$SESSION:io" "$@"; sleep 0.5; cmd_io_tail 20 ;;
   io-tail)    cmd_io_tail "$@" ;;
   wait-gdb)   acquire_lock "$GDB_LOCK"; cmd_wait_gdb "$@" ;;
-  attach-cmd) echo "tmux -S '$SOCKET' attach -r -t $SESSION" ;;
+  attach-cmd) cmd_attach_cmd ;;
   stop)       acquire_lock "$GDB_LOCK"; cmd_stop ;;
   help|-h|--help) usage ;;
   *) die "unknown subcommand: $sub (try help)" ;;

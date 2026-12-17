@@ -59,8 +59,7 @@ p.sendlineafter(b'> ', b'1')
 p = gdb.debug(elf.path, gdbscript='breakrva 0x1234\ncontinue')
 ```
 Starts the binary paused at loader entry (PIE base already mapped) while keeping I/O on `p`.
-Use this when `kernel.yama.ptrace_scope=1` blocks `gdb.attach` or when you need breakpoints
-before initialization runs.
+Use this when the project starts a new process under the debugger and needs to observe initialization.
 
 ### C. Toggleable Debug Mode (`args.GDB`)
 ```python
@@ -125,7 +124,7 @@ $P io 'print(p.recvline())'
 
 | Symptom | Cause | Resolution |
 |---|---|---|
-| `wait-gdb` returns `RC=7` with `ptrace: Operation not permitted` | Yama `ptrace_scope` blocks attaching | Ask user to run `echo 0 \| sudo tee /proc/sys/kernel/yama/ptrace_scope`, or switch to `gdb.debug` |
+| `wait-gdb` returns `RC=7` with `ptrace: Operation not permitted` | The host denied the attach request | Report the restriction and leave system permissions unchanged |
 | `wait-gdb` returns `RC=7` with `ptrace: No such process` | Target exited before attach finished | Add `pause()` after `gdb.attach` or check if target crashes immediately (`$P io-tail 30`) |
 | `wait-gdb` returns `RC=5` (no new gdb window) | `term` was never invoked | Check `$P io-tail 30`; verify `context.terminal` uses absolute paths and `chmod +x` |
 | `warning: agent.gdb was not auto-loaded` | Custom launcher bypassed wrapper rewrite | Add `context.gdb_binary = '/abs/path/to/pwndbg/scripts/pwndbg-gdb'`, or run `$P cmd 'source /abs/path/agent.gdb'` |

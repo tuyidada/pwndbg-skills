@@ -51,26 +51,32 @@ fi
 list_sessions() {
   local label="$1"; shift
   local tmux_cmd=(tmux "$@")
+  local sessions name attached created attached_label found=false
+  local format=$'#{session_name}\t#{session_attached}\t#{t:session_created}'
 
-  if ! sessions="$("${tmux_cmd[@]}" list-sessions -F '#{session_name}\t#{session_attached}\t#{session_created_string}' 2>/dev/null)"; then
+  if ! sessions="$("${tmux_cmd[@]}" list-sessions -F "$format" 2>/dev/null)"; then
     echo "No tmux server found on $label" >&2
     return 1
   fi
 
-  if [[ -n "$query" ]]; then
-    sessions="$(printf '%s\n' "$sessions" | grep -i -- "$query" || true)"
-  fi
-
-  if [[ -z "$sessions" ]]; then
-    echo "No sessions found on $label"
-    return 0
-  fi
-
-  echo "Sessions on $label:"
-  printf '%s\n' "$sessions" | while IFS=$'\t' read -r name attached created; do
-    attached_label=$([[ "$attached" == "1" ]] && echo "attached" || echo "detached")
+  while IFS=$'\t' read -r name attached created; do
+    [[ -n "$name" ]] || continue
+    if [[ -n "$query" ]] && ! grep -Fiq -- "$query" <<< "$name"; then
+      continue
+    fi
+    if [[ "$found" == false ]]; then
+      echo "Sessions on $label:"
+      found=true
+    fi
+    attached_label=detached
+    if (( attached > 0 )); then
+      attached_label=attached
+    fi
     printf '  - %s (%s, started %s)\n' "$name" "$attached_label" "$created"
-  done
+  done <<< "$sessions"
+  if [[ "$found" == false ]]; then
+    echo "No sessions found on $label"
+  fi
 }
 
 if [[ "$scan_all" == true ]]; then

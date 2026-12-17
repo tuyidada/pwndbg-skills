@@ -4,12 +4,14 @@ set -euo pipefail
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../scripts" && pwd -P)"
 shared="$script_dir/shared-session.sh"
 wait_for_text="$script_dir/wait-for-text.sh"
+find_sessions="$script_dir/find-sessions.sh"
 tmux_bin="$(command -v tmux)"
 test_root="$(mktemp -d "${TMPDIR:-/tmp}/shared-session-test.XXXXXX")"
 socket="$test_root/tmux.sock"
 tmux_tmpdir="$test_root/tmux-tmp"
 mkdir -m 700 -p "$tmux_tmpdir"
 export TMUX_TMPDIR="$tmux_tmpdir"
+export CLAUDE_TMUX_LOCK_DIR="$test_root/locks"
 server_started=false
 default_server_started=false
 
@@ -45,6 +47,7 @@ expect_exit() {
 
 bash -n "$shared"
 bash -n "$wait_for_text"
+bash -n "$find_sessions"
 
 "$tmux_bin" -f /dev/null -S "$socket" new-session -d -s unmanaged sleep 300
 server_started=true
@@ -57,6 +60,16 @@ status="$(bash "$shared" -S "$socket" status)"
 assert_contains "$status" "managed:0.0"
 [[ "$status" != *"unmanaged:0.0"* ]] || fail "status listed an unmanaged pane"
 
+created_at="$("$tmux_bin" -S "$socket" display-message -p -t '=unmanaged:' '#{t:session_created}')"
+[[ -n "$created_at" ]] || fail "missing session creation time"
+listing="$(bash "$find_sessions" -S "$socket" -q UNMAN)"
+assert_contains "$listing" "unmanaged (detached, started $created_at)"
+[[ "$listing" != *" - managed "* ]] || fail "session filter returned an unrelated session"
+for query in 'man.ged' '0'; do
+  listing="$(bash "$find_sessions" -S "$socket" -q "$query")"
+  assert_contains "$listing" "No sessions found"
+done
+
 "$tmux_bin" -S "$socket" new-window -d -t managed -n adopted sleep 300
 adopted="$(bash "$shared" -S "$socket" adopt -t managed:1.0)"
 attach="$(bash "$shared" -S "$socket" attach -t managed:1.0)"
@@ -66,9 +79,8 @@ assert_contains "$adopted" "attach -t '$attach_target'"
 assert_contains "$attach" "attach -t '$attach_target'"
 
 ai_target="managed:0.0"
-"$tmux_bin" -S "$socket" send-keys -t "$ai_target" -l -- 'echo SHARED_WAIT_MATCH'
-"$tmux_bin" -S "$socket" send-keys -t "$ai_target" Enter
-bash "$wait_for_text" -S "$socket" -t "$ai_target" -p SHARED_WAIT_MATCH -T 3
+bash "$shared" -S "$socket" send -t "$ai_target" --expect-generation 1 -- 'echo SHARED_WAIT_MATCH'
+bash "$wait_for_text" -S "$socket" -t "$ai_target" -p '^SHARED_WAIT_MATCH[[:space:]]*$' -T 3
 timeout_output="$test_root/timeout.out"
 timeout_error="$test_root/timeout.err"
 expect_exit 1 bash "$wait_for_text" -S "$socket" -t "$ai_target" -p NEVER_MATCH -T 1 \
@@ -78,6 +90,7 @@ if grep -q 'shared-session-state=' "$timeout_error"; then
 fi
 
 bash "$shared" -S "$socket" to-human -t "$ai_target" --expect-generation 1 >/dev/null
+expect_exit 3 bash "$shared" -S "$socket" snapshot -t "$ai_target" --expect-generation 2
 expect_exit 3 bash "$wait_for_text" -S "$socket" -t "$ai_target" -p NEVER_MATCH -T 1
 
 tmux_env="$("$tmux_bin" -S "$socket" display-message -p '#{socket_path},#{pid},#{session_id}')"
@@ -86,6 +99,10 @@ expect_exit 3 bash "$wait_for_text" -t "$ai_target" -p NEVER_MATCH -T 1
 unset TMUX
 
 bash "$shared" -S "$socket" to-ai -t "$ai_target" --expect-generation 2 >/dev/null
+expect_exit 3 bash "$shared" -S "$socket" send -t "$ai_target" --expect-generation 1 -- 'echo STALE_TURN'
+snapshot="$(bash "$shared" -S "$socket" snapshot -t "$ai_target" --expect-generation 3 -n 5)"
+assert_contains "$snapshot" "SHARED_WAIT_MATCH"
+[[ "$snapshot" != *"STALE_TURN"* ]] || fail "a stale turn wrote to the pane"
 
 "$tmux_bin" -f /dev/null -L default new-session -d -s default-only sleep 300
 default_server_started=true
