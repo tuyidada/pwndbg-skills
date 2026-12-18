@@ -158,4 +158,4 @@ pointing outside `[heap]` or tagged `[corrupted]` signals corrupted heap metadat
 - **In-GDB filtering (`pipe`, GDB ≥ 12):** `pipe info functions | grep -i read`,
   `pipe heap | grep -c Allocated`, `pipe vmmap | grep rw-p`.
 - **Large outputs:** `$P cmd -n 250 'heap'` or `$P cmd -n 0 'vmmap'` overrides the 80-line cap;
-  otherwise grep `/tmp/claude-tmux-sockets/agent-pwndbg.state/last.out` or run `$P last 1,100p`.
+  otherwise run `$P last 1,100p` or search the `last.out` path printed with the truncation message.

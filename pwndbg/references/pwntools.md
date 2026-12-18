@@ -3,10 +3,10 @@
 Split responsibilities cleanly across the two windows of `agent-pwndbg`: `pwntools` owns
 target I/O (including raw binary payloads with `\x00`, control bytes, and multi-stage pipes),
 while `pwndbg` owns inspection and execution control. Both live in the same tmux session so
-the agent uses one CLI (`pwndbg.sh`) and a human can watch everything with one `attach -r`.
+both the agent and user can join with `tmux attach -t '=agent-pwndbg'`.
 
 ```text
-agent-pwndbg (socket: $CLAUDE_TMUX_SOCKET_DIR/claude.sock)
+agent-pwndbg (default tmux server)
 ├─ io  : python3 solve.py      ◀── $P io / io-keys / io-tail
 └─ gdb : pwndbg                ◀── $P cmd / batch / wait / wait-gdb / int
 ```
@@ -35,8 +35,9 @@ context.binary = elf = ELF('./chall')
   pane exits, the Python caller exits, or `SIGTERM` arrives. This satisfies pwntools'
   `proc.wait_for_debugger(pid, gdb_pid)` contract and prevents false `debugger exited!` races.
 
-> Keep `CLAUDE_TMUX_SOCKET_DIR` / `PWNDBG_SOCKET` identical between the agent shell and the
-> script environment so both talk to the same tmux server.
+> Keep the same `PWNDBG_SESSION`, `PWNDBG_WINDOW`, `PWNDBG_SOCKET` and state directory
+> in both shells. The driver passes them to new `io` shells. Check these settings
+> in an existing shell. For a custom socket use `"$P" attach-cmd` for the full command.
 
 ## 2. Attachment Patterns
 
@@ -128,5 +129,5 @@ $P io 'print(p.recvline())'
 | `wait-gdb` returns `RC=7` with `ptrace: No such process` | Target exited before attach finished | Add `pause()` after `gdb.attach` or check if target crashes immediately (`$P io-tail 30`) |
 | `wait-gdb` returns `RC=5` (no new gdb window) | `term` was never invoked | Check `$P io-tail 30`; verify `context.terminal` uses absolute paths and `chmod +x` |
 | `warning: agent.gdb was not auto-loaded` | Custom launcher bypassed wrapper rewrite | Add `context.gdb_binary = '/abs/path/to/pwndbg/scripts/pwndbg-gdb'`, or run `$P cmd 'source /abs/path/agent.gdb'` |
-| Previous `gdb` window disappears on rerun | Intentional single-session design | `term` replaces `gdb` cleanly so incremental line tracking starts at 0 |
+| Existing debugger window preserved on rerun | The window was created outside this driver or has multiple panes | Attach to the existing session and inspect the layout before choosing a separate debugger window |
 | `gdb` window shows `Pane is dead` after script exits | Inferior exited and GDB terminated | Normal; inspect final lines with `$P tail 30`, then rerun script to recreate |

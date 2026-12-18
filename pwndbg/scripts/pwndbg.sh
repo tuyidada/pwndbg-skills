@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # pwndbg.sh - drive a pwndbg/gdb instance living in a fixed tmux session.
 #
-# The agent never attaches; it sends commands with send-keys and reads only the
+# The controller sends commands with send-keys and reads only the
 # *new* output produced by each command (diffed by absolute pane line numbers),
 # so every call costs only as many tokens as the command actually printed.
 #
@@ -21,15 +21,30 @@
 #   io-keys <tmux keys...>  raw keys to the io window (e.g. `io-keys C-c`)
 #   io-tail [N]             last N lines of the io window
 #   wait-gdb [-T s]         after `io` launched a pwntools script: wait for the NEW gdb window + prompt
-#   attach-cmd              print the command a human can use to watch the session
-#   stop                    quit gdb and kill the session
+#   attach-cmd              print the native read-write tmux attach command
+#   stop                    close the debugger and io panes created by this driver
 set -uo pipefail
 
-SOCKET_DIR="${CLAUDE_TMUX_SOCKET_DIR:-${TMPDIR:-/tmp}/claude-tmux-sockets}"
-SOCKET="${PWNDBG_SOCKET:-$SOCKET_DIR/claude.sock}"
+SOCKET_ROOT="${CLAUDE_TMUX_SOCKET_DIR:-${TMPDIR:-/tmp}/claude-tmux-sockets}"
+SOCKET_DIR="$SOCKET_ROOT"
+SOCKET="${PWNDBG_SOCKET:-}"
+TMUX_SERVER=(-L default)
+if [[ -n "$SOCKET" ]]; then
+  TMUX_SERVER=(-S "$SOCKET")
+  if [[ "$SOCKET" != "$SOCKET_DIR/claude.sock" ]]; then
+    socket_key=$(printf '%s' "$SOCKET" | cksum | cut -d ' ' -f 1)
+    SOCKET_DIR="$SOCKET_DIR/socket-$socket_key"
+  fi
+else
+  SOCKET_DIR="$SOCKET_DIR/default"
+fi
 SESSION="${PWNDBG_SESSION:-agent-pwndbg}"
 WIN="${PWNDBG_WINDOW:-gdb}"
-TARGET="$SESSION:$WIN"
+GDB_WINDOW="=$SESSION:=$WIN"
+IO_WINDOW="=$SESSION:=io"
+TARGET="$GDB_WINDOW"
+IO_TARGET="$IO_WINDOW"
+PANE_FORMAT='#{pane_id}:#{pid}:#{session_id}:#{pane_pid}'
 STATE_DIR="${PWNDBG_STATE_DIR:-$SOCKET_DIR/$SESSION.state}"
 SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PRE_PROFILE="${PWNDBG_PRE_PROFILE:-$SKILL_DIR/assets/pre.gdb}"
@@ -54,7 +69,7 @@ LAST_RAW=""
 LAST_OUT=""
 
 # Always close FD 9 so a newly spawned tmux server daemon never inherits our flock!
-t() { tmux -S "$SOCKET" "$@" 9>&-; }
+t() { tmux "${TMUX_SERVER[@]}" "$@" 9>&-; }
 
 die() { echo "pwndbg.sh: $*" >&2; exit 1; }
 
@@ -83,8 +98,33 @@ acquire_lock() {
   fi
 }
 
-have_session() { t has-session -t "$SESSION" 2>/dev/null; }
-have_window()  { have_session && t list-windows -t "$SESSION" -F '#{window_name}' 2>/dev/null | grep -qx "$WIN"; }
+have_session() { t has-session -t "=$SESSION" 2>/dev/null; }
+
+created_pane() {
+  local record="$STATE_DIR/$1.pane" window="$2" reference
+  [[ -s "$record" ]] || return 1
+  read -r reference < "$record" || return 1
+  t list-panes -t "$window" -F "$PANE_FORMAT" 2>/dev/null | grep -Fx -- "$reference" >/dev/null || return 1
+  printf '%s\n' "${reference%%:*}"
+}
+
+have_window() {
+  TARGET=$(created_pane gdb "$GDB_WINDOW") && return 0
+  local pane program
+  pane=$(t list-panes -t "$GDB_WINDOW" -F '#{pane_id} #{pane_current_command}' 2>/dev/null) || return 1
+  [[ "$pane" != *$'\n'* ]] || return 1
+  read -r TARGET program <<< "$pane"
+  case "$program" in
+    gdb|gdb-*|*-gdb|pwndbg|"${GDB_BIN##*/}") return 0 ;;
+    *) [[ "$(cursor_line)" =~ $PROMPT_RE ]] ;;
+  esac
+}
+
+use_io_pane() {
+  IO_TARGET=$(created_pane io "$IO_WINDOW") && return 0
+  IO_TARGET=$(t list-panes -t "$IO_WINDOW" -F '#{pane_id}' 2>/dev/null) || die "no unique io window in session $SESSION"
+  [[ "$IO_TARGET" != *$'\n'* ]] || die "multiple io panes in $SESSION; attach to select one"
+}
 
 # absolute line number of the cursor (history_size + cursor_y)
 abs_cursor() {
@@ -339,27 +379,62 @@ parse_opts() {  # consumes -T/-n options, leaves rest in ARGS
 # Session layout:  <session>:io  plain shell (run the pwntools driver script here)
 #                  <session>:gdb pwndbg (always a *fresh* window -> history starts at 0)
 ensure_session() {
-  mkdir -p "$SOCKET_DIR" "$STATE_DIR"
-  if ! have_session; then
-    # history-limit is applied at pane creation, so set it on the session
-    # before the gdb window exists.
-    t -f /dev/null new-session -d -s "$SESSION" -n io -x 220 -y 50 -c "$PWD" \; \
-      set-option -t "$SESSION" history-limit 200000
+  mkdir -p "$SOCKET_DIR" "$STATE_DIR" || return 1
+  local reference
+  local io_options=(-d -P -F "$PANE_FORMAT" -n io -c "$PWD"
+    -e "PWNDBG_SESSION=$SESSION" -e "PWNDBG_SOCKET=$SOCKET"
+    -e "PWNDBG_WINDOW=$WIN" -e "CLAUDE_TMUX_SOCKET_DIR=$SOCKET_ROOT"
+    -e "PWNDBG_STATE_DIR=${PWNDBG_STATE_DIR:-}")
+  if have_session; then
+    if t list-windows -t "=$SESSION" -F '#{window_name}' | grep -Fx io >/dev/null; then
+      use_io_pane
+      return 0
+    fi
+    reference=$(t new-window -t "=$SESSION:" "${io_options[@]}") || return 1
+  else
+    reference=$(t new-session -s "$SESSION" -x 220 -y 50 "${io_options[@]}") || return 1
+    t set-option -t "=$SESSION:" history-limit 200000 || return 1
   fi
+  printf '%s\n' "$reference" > "$STATE_DIR/io.pane" || return 1
+  IO_TARGET="${reference%%:*}"
 }
 
 gdb_pane_id() { t display-message -p -t "$TARGET" '#{pane_id}' 2>/dev/null || echo none; }
 
 spawn_gdb_window() {
-  ensure_session
-  t kill-window -t "$TARGET" 2>/dev/null || true
-  t new-window -d -t "$SESSION:" -n "$WIN" -c "$PWD" "$1"
-  t set-option -w -t "$TARGET" remain-on-exit on 2>/dev/null || true
+  local previous="" reference
+  local window_options=(-d)
+  if ! have_session; then
+    window_options=()
+  elif t list-windows -t "=$SESSION" -F '#{window_name}' | grep -Fx -- "$WIN" >/dev/null; then
+    if ! previous=$(created_pane gdb "$GDB_WINDOW") ||
+       [[ "$(t display-message -p -t "$previous" '#{window_panes}')" != 1 ]]; then
+      echo "[pwndbg.sh] existing $WIN window preserved. Attach to $SESSION or choose another PWNDBG_WINDOW." >&2
+      return 6
+    fi
+    if [[ "$(t display-message -p -t "$previous" '#{window_active}')" == 1 ]]; then
+      window_options=()
+    fi
+  fi
+  ensure_session || return 1
+  reference=$(t new-window "${window_options[@]}" -t "=$SESSION:" -n "$WIN" -c "$PWD" \
+    -P -F "$PANE_FORMAT" "$1") || return 1
+  if [[ -n "$previous" ]] && ! t kill-pane -t "$previous"; then
+    t kill-pane -t "${reference%%:*}" || return 1
+    return 1
+  fi
+  printf '%s\n' "$reference" > "$STATE_DIR/gdb.pane" || return 1
+  TARGET="${reference%%:*}"
+  t set-option -w -t "$TARGET" remain-on-exit on || return 1
   echo -1 > "$STATE_DIR/mark"
 }
 
 cmd_attach_cmd() {
-  printf 'tmux -S %q attach -r -t %q\n' "$SOCKET" "$SESSION"
+  printf 'tmux'
+  if [[ -n "$SOCKET" ]]; then
+    printf ' -S %q' "$SOCKET"
+  fi
+  printf ' attach -t %q\n' "=$SESSION"
 }
 
 cmd_start() {
@@ -376,23 +451,25 @@ cmd_start() {
   local new_sig="$*"
   if (( fresh == 0 )) && have_window && ! pane_dead; then
     local old_sig=""
-    old_sig="$(cat "$STATE_DIR/start_args" 2>/dev/null || true)"
+    if created_pane gdb "$GDB_WINDOW" >/dev/null; then
+      old_sig="$(cat "$STATE_DIR/start_args" 2>/dev/null || true)"
+    fi
     if [[ -n "$new_sig" && "$new_sig" != "$old_sig" ]]; then
-      echo "[pwndbg.sh] refusing: session $SESSION already has a live gdb window (started with: '${old_sig:-<none>}'). Run 'stop' first or use 'start -f $new_sig' to restart."
+      echo "[pwndbg.sh] session $SESSION already has a live debugger (started with: '${old_sig:-unknown}'). Check the target with $(cmd_attach_cmd)."
       return 6
     fi
-    echo "[pwndbg.sh] session $SESSION already exists (state: $(state)). Reusing it. Use 'start -f ...' or 'stop' for a fresh one."
+    echo "[pwndbg.sh] resuming session $SESSION (state: $(state)) — $(cmd_attach_cmd)"
     return 0
   fi
   local q="" a
   for a in "$@"; do q+=" $(printf '%q' "$a")"; done
-  spawn_gdb_window "exec env DEBUGINFOD_URLS= PWNDBG_NO_AUTOUPDATE=1 $(printf '%q' "$GDB_BIN") -q -ix $(printf '%q' "$PRE_PROFILE") -x $(printf '%q' "$PROFILE")$q"
+  spawn_gdb_window "exec env DEBUGINFOD_URLS= PWNDBG_NO_AUTOUPDATE=1 $(printf '%q' "$GDB_BIN") -q -ix $(printf '%q' "$PRE_PROFILE") -x $(printf '%q' "$PROFILE")$q" || return $?
   printf '%s' "$new_sig" > "$STATE_DIR/start_args"
   TIMEOUT=$(( TIMEOUT < 30 ? 30 : TIMEOUT ))
   wait_prompt; local rc=$?
   report "$rc" startup
   rc=$?
-  echo "[pwndbg.sh] human monitor: $(cmd_attach_cmd)"
+  echo "[pwndbg.sh] session $SESSION — $(cmd_attach_cmd)"
   return "$rc"
 }
 
@@ -478,6 +555,7 @@ cmd_wait() {
 cmd_int() {
   TIMEOUT=5
   parse_opts "$@"
+  have_window || die "no gdb window in session $SESSION"
   save_mark
   t send-keys -t "$TARGET" C-c
   wait_prompt; local rc=$?
@@ -587,7 +665,10 @@ cmd_keys() {
   report "$rc" plain
 }
 
-cmd_tail() { t capture-pane -p -J -t "$TARGET" -S "-${1:-40}" | trim_trailing_blanks | tail -n "${1:-40}"; }
+cmd_tail() {
+  have_window || die "no gdb window in session $SESSION"
+  t capture-pane -p -J -t "$TARGET" -S "-${1:-40}" | trim_trailing_blanks | tail -n "${1:-40}"
+}
 
 cmd_last() {
   local f="$STATE_DIR/last.out" range="${1:-}"
@@ -917,7 +998,7 @@ cmd_term() {
   local parent_pid=$PPID
   local launch_script
   launch_script="$(build_term_launch "$@")" || die "failed to prepare term launch script"
-  spawn_gdb_window "exec $(printf '%q' "$launch_script")"
+  spawn_gdb_window "exec $(printf '%q' "$launch_script")" || return $?
   printf '%s' "pwntools-term:$*" > "$STATE_DIR/start_args"
   local pane_id
   pane_id="$(gdb_pane_id)"
@@ -940,27 +1021,47 @@ cmd_term() {
 
 cmd_stop() {
   have_session || { echo "no session"; return 0; }
-  if have_window && [[ "$(state)" == running ]]; then t send-keys -t "$TARGET" C-c; sleep 0.3; fi
-  if have_window; then
-    t send-keys -t "$TARGET" -l -- "quit"; t send-keys -t "$TARGET" Enter
-    sleep 0.5
-    t send-keys -t "$TARGET" y Enter 2>/dev/null || true
-    sleep 0.3
+  local debugger io
+  debugger=$(created_pane gdb "$GDB_WINDOW") || debugger=""
+  io=$(created_pane io "$IO_WINDOW") || io=""
+  if [[ -z "$debugger" && -z "$io" ]]; then
+    echo "[pwndbg.sh] session $SESSION has no matching driver panes. Preserved."
+    return 0
   fi
-  t kill-session -t "$SESSION" 2>/dev/null || true
-  rm -rf "$STATE_DIR"
-  echo "[pwndbg.sh] session $SESSION stopped"
+  if [[ -n "$debugger" ]]; then
+    TARGET="$debugger"
+    if [[ "$(state)" == running ]]; then
+      t send-keys -t "$debugger" C-c
+      sleep 0.3
+    fi
+    if [[ "$(state)" == prompt ]]; then
+      t send-keys -t "$debugger" -l -- quit \; send-keys -t "$debugger" Enter
+      sleep 0.5
+      if [[ "$(state)" == confirm ]]; then
+        t send-keys -t "$debugger" y Enter
+        sleep 0.3
+      fi
+    fi
+    if created_pane gdb "$GDB_WINDOW" >/dev/null; then
+      t kill-pane -t "$debugger" || return 1
+    fi
+  fi
+  if [[ -n "$io" ]] && created_pane io "$IO_WINDOW" >/dev/null; then
+    t kill-pane -t "$io" || return 1
+  fi
+  rm -f -- "$STATE_DIR"/{gdb.pane,io.pane,mark,last.out,start_args,gdb_pane_before_io,batch.gdb,term-launch.sh,term-wrapped,term-wrapped-inner}
+  rmdir -- "$STATE_DIR" 2>/dev/null || true
+  echo "[pwndbg.sh] closed driver panes in $SESSION"
 }
 
 # io window: plain shell where a pwntools driver script / python REPL runs.
 cmd_io() {
   local w=1
   if [[ "${1:-}" == -w ]]; then w="$2"; shift 2; fi
-  ensure_session
+  ensure_session || return 1
   # remember which gdb pane exists now, so `wait-gdb` can detect a new one
   if have_window; then gdb_pane_id; else echo none; fi > "$STATE_DIR/gdb_pane_before_io"
-  t send-keys -t "$SESSION:io" -l -- "$*"
-  t send-keys -t "$SESSION:io" Enter
+  t send-keys -t "$IO_TARGET" -l -- "$*" \; send-keys -t "$IO_TARGET" Enter || return 1
   sleep "$w"
   cmd_io_tail 20
 }
@@ -998,7 +1099,10 @@ cmd_wait_gdb() {
   return "$rc"
 }
 
-cmd_io_tail() { t capture-pane -p -J -t "$SESSION:io" -S "-${1:-40}" | trim_trailing_blanks | tail -n "${1:-40}"; }
+cmd_io_tail() {
+  use_io_pane
+  t capture-pane -p -J -t "$IO_TARGET" -S "-${1:-40}" | trim_trailing_blanks | tail -n "${1:-40}"
+}
 
 usage() { sed -n '2,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; cat <<EOF
 
@@ -1008,7 +1112,7 @@ Options for cmd/batch/wait/int/input/wait-gdb:
 Wait/Input options:
   -e <regex>  return RC=0 as soon as new inferior output matches <regex> (wait / input)
   -W          no-wait: 0.2s settle, return RC=0 while inferior stays running (input only)
-Env: PWNDBG_SESSION=$SESSION PWNDBG_SOCKET=$SOCKET PWNDBG_PROFILE=$PROFILE PWNDBG_LOCK_TIMEOUT=$LOCK_TIMEOUT
+Env: PWNDBG_SESSION=$SESSION PWNDBG_SOCKET=${SOCKET:-(default server)} PWNDBG_PROFILE=$PROFILE PWNDBG_LOCK_TIMEOUT=$LOCK_TIMEOUT
 Exit codes:
   0 prompt back (ok) | 2 still running | 3 pager | 4 confirm | 5 dead/missing
   6 wrong state (refused) | 7 gdb command or attach error | 8 lock timeout
@@ -1029,7 +1133,7 @@ case "$sub" in
   last)       cmd_last "$@" ;;
   term)       cmd_term "$@" ;;
   io)         acquire_lock "$IO_LOCK"; cmd_io "$@" ;;
-  io-keys)    acquire_lock "$IO_LOCK"; have_session || die "no session"; t send-keys -t "$SESSION:io" "$@"; sleep 0.5; cmd_io_tail 20 ;;
+  io-keys)    acquire_lock "$IO_LOCK"; use_io_pane; t send-keys -t "$IO_TARGET" "$@"; sleep 0.5; cmd_io_tail 20 ;;
   io-tail)    cmd_io_tail "$@" ;;
   wait-gdb)   acquire_lock "$GDB_LOCK"; cmd_wait_gdb "$@" ;;
   attach-cmd) cmd_attach_cmd ;;

@@ -1,82 +1,71 @@
 ---
 name: tmux
 description: >-
-  Operate live tmux sessions, windows and panes, drive interactive CLI programs or
-  REPLs, and hand the same terminal between a person and the agent (分屏、查看窗格、
-  向交互式终端输入、接管或交还终端). Use tmux-guide for unattended jobs and
-  pwndbg for live Linux GDB debugging. Explaining a command needs no terminal access.
+  Create or join a named tmux session, split panes, run interactive programs and
+  REPLs, or continue in the same terminal as the user (进入已有会话、分屏、接着操作、
+  把终端留给我). Use tmux-guide for unattended jobs and pwndbg for live Linux GDB debugging.
 license: MIT
 ---
 
-# tmux — Interactive terminals and handoff
+# tmux — Shared interactive terminals
 
-Use Bash and tmux on Linux, WSL or macOS. Shared control requires tmux 3.0a+.
-Set `SKILL_DIR` to the absolute path of this skill and run commands in the user's project.
+The user and agent can both attach read-write, whoever created the session.
+Use the default tmux server so the session name is enough to reconnect.
+For a specified server, keep the same `-L name` or `-S path` on each call.
 
-## Identify the terminal first
+## Join or create
 
-- **New private terminal** — use the private socket below. Keep the socket and returned
-  pane ID for subsequent calls. A long-lived REPL is still interactive.
-- **Shared terminal or takeover** — read [the handoff procedure](references/handoff.md)
-  before creating, adopting or operating the pane. Use the guarded commands throughout.
-- **Existing pane** — use only the server and target identified by the user. Inspect
-  `bash "$SKILL_DIR/scripts/shared-session.sh" -S "$SOCKET" status -t "$TARGET"`
-  before reading or typing. If `managed=yes`, follow the handoff procedure.
-  `managed=no` conveys no permission to take over a person's live input.
-- **Dedicated controllers** — leave a debugger's `agent-pwndbg` session to `pwndbg`
-  and background job lifecycle to `tmux-guide`. Watching a session read-only needs
-  no ownership transfer.
-
-Use `-S` for a socket path and `-L` for a server name (e.g. `-L default`). Keep
-the same selector on every call. Never attach from an agent shell.
-
-## Drive a new, agent-only REPL
-
-Use `-f /dev/null` when starting a clean server. If the session already exists,
-stop and identify it before reuse.
+For a request like “接着用 work”, run this in an interactive terminal with a
+PTY. Keep the terminal open for input. Use the actual session name.
 
 ```bash
-umask 077
-SOCKET_DIR="${CLAUDE_TMUX_SOCKET_DIR:-${TMPDIR:-/tmp}/claude-tmux-sockets}"
-mkdir -p "$SOCKET_DIR" || exit 1
-SOCKET="$SOCKET_DIR/claude.sock"
-SESSION=claude-py
-WAIT="$SKILL_DIR/scripts/wait-for-text.sh"
-TARGET=$(tmux -f /dev/null -S "$SOCKET" new-session -d -P -F '#{pane_id}' \
-  -s "$SESSION" -n main -x 200 -y 50 -c "$PWD" env PYTHON_BASIC_REPL=1 python3 -q) || exit 1
-printf 'Watch with tmux -S %q attach -r -t =%s\n' "$SOCKET" "$SESSION"
-bash "$WAIT" -S "$SOCKET" -t "$TARGET" -p '^>>>[[:space:]]*$' -T 15 || exit $?
+tmux attach -t '=work'
 ```
 
-Share the printed monitor command with the user. Send literal text with `-l --` and
-special keys separately. Reserve `C-c` for an intentional interrupt. Use files or
-pipes for binary data.
+- For a new shell, run `tmux new-session -s work -c "$PWD"`. When either creating
+  or rejoining is intended, use `tmux new-session -A -s work`.
+- When asked to resume an existing session, use an exact target (`=work`).
+  If missing, check `tmux ls` and the server before proceeding.
+- Inside tmux, use `tmux switch-client -t '=work'` on your own client. For
+  launchers running inside another server, see [connection details](references/handoff.md).
+- If attach reports `terminal does not support clear` and the PTY has
+  `TERM=dumb`, set a matching terminal type for that call, e.g.
+  `TERM=xterm-256color tmux attach -t '=work'` in an xterm-compatible PTY.
+- Read the current screen, active pane, prompt and any partial input before
+  typing. A person can stay attached and change the terminal between turns.
+  When the user wants to type, pause automated input and polling.
+
+Detach your own client with the tmux prefix followed by `d` (default `Ctrl+b d`).
+Leave the session running and give the user its name, e.g. `work`. For a custom
+server include its attach command. Close a pane only when cleanup is requested.
+
+## Inspect a pane or run a single action
+
+Use native tmux commands for layout, noninteractive tools and short checks.
+From a separate shell, identify the requested pane by ID. This example uses the
+default server explicitly, including when the caller has a different `$TMUX`.
 
 ```bash
-tmux -S "$SOCKET" send-keys -t "$TARGET" -l -- 'print(2 + 2)' || exit 1
-tmux -S "$SOCKET" send-keys -t "$TARGET" Enter || exit 1
-bash "$WAIT" -S "$SOCKET" -t "$TARGET" -p '^4[[:space:]]*$' -T 10 || exit $?
-tmux -S "$SOCKET" capture-pane -p -J -t "$TARGET" -S -20
+SESSION=work
+tmux -L default list-panes -s -t "=$SESSION:" \
+  -F '#{window_index}.#{pane_index} #{pane_id} #{pane_current_command} #{pane_current_path}'
 ```
 
-[wait-for-text.sh](scripts/wait-for-text.sh) searches the screen **and history**.
-A repeated prompt or echoed command can match immediately. Prefer a distinctive
-output line for this turn and confirm the current prompt before sending more.
-Use `-F` for literal text and `-l N` to limit history. A timeout (exit 1) prints
-the capture to stderr. On a control interruption (exit 3), stop and check
-`status`. Never replay input automatically.
+Use the actual ID from the listing in place of `%3`. For an existing Python
+prompt, check the screen first, then send literal text and Enter.
 
-## Manage the requested layout
+```bash
+TARGET=%3
+tmux -L default capture-pane -p -J -t "$TARGET" -S -20
+tmux -L default send-keys -t "$TARGET" -l -- 'print(2 + 2)' \; send-keys -t "$TARGET" Enter
+```
 
-- List sessions on the selected socket with
-  `bash "$SKILL_DIR/scripts/find-sessions.sh" -S "$SOCKET" -q "$NAME"`.
-  [find-sessions.sh](scripts/find-sessions.sh) accepts a case-insensitive name
-  substring. Omit `-q` to list all on that socket. `--all` scans the agent socket directory.
-- Inspect panes in one session with `tmux -S "$SOCKET" list-panes -s -t "=$SESSION" -F '#{session_name}:#{window_index}.#{pane_index} #{pane_id} #{pane_current_command}'`.
-  Prefer a returned pane ID to an assumed index such as `0.0`.
-- To split an agent-only pane side by side, use
-  `tmux -S "$SOCKET" split-window -d -h -t "$TARGET" -c "$PWD" -P -F '#{pane_id}'`.
-  Use `-v` for a top/bottom split.
-- Exit the program normally when finished. If cleanup is needed, close only the
-  disposable pane you created with `tmux -S "$SOCKET" kill-pane -t "$TARGET"`.
-  Preserve shared state, the user's other panes and any session requested for later use.
+- For a side-by-side split, run `tmux -L default split-window -d -h -t "$TARGET" -c "$PWD" -P -F '#{pane_id}'`.
+  Use `-v` for a top/bottom split. For a new Python REPL use `PYTHON_BASIC_REPL=1 python3 -q`.
+- For optional bounded polling use `bash "$SKILL_DIR/scripts/wait-for-text.sh" -L default -t "$TARGET" -p '^4[[:space:]]*$' -T 10`,
+  with `SKILL_DIR` pointing to this skill. [wait-for-text.sh](scripts/wait-for-text.sh)
+  searches the screen and history (`-l N` lines, `-F` for literal text). A match
+  can be old or echoed. Recheck the prompt before continuing. Timeout prints
+  the capture to stderr and returns 1. An unavailable pane returns 3.
+- To filter sessions by name, [find-sessions.sh](scripts/find-sessions.sh) supports
+  `-q substring` and the same server selectors.
